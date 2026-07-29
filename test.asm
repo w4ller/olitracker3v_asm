@@ -1,15 +1,9 @@
 ; ---------------------------------------------------------------------------
-; test_wave_file.asm – Test con wavetable letta dal file prova3ch.bin
+; test_freq.asm – Legge la frequenza dalla tabella frequenze del file
 ; Thomson MO6 / Olivetti PC128 (CPU 6809)
 ;
-; OBBIETTIVO: leggere la wavetable dal file binario (dopo l'header e i pattern)
-; e usarla per generare un suono con frequenza fissa.
-; Niente volume, niente BPM, niente lettura da file (solo la wavetable).
-; 
-; STRUTTURA IN MEMORIA:
-;   $3000 - ...   : codice player
-;   ...            : (dopo il codice) dati della canzone (INCLUDEBIN)
-;   $4000 - ...    : variabili in Direct Page
+; OBBIETTIVO: leggere la prima frequenza dalla tabella frequenze del file binario
+; e usarla per generare il suono. La wavetable è già letta dal file.
 ; ---------------------------------------------------------------------------
 
         ORG     $3000
@@ -31,7 +25,7 @@ START:
         ; Inizializza DAC
         JSR     InitDAC
 
-        ; --- Legge l'header per calcolare l'offset della wavetable ---
+        ; --- Legge l'header per calcolare gli offset ---
         LDX     #SONGDATA
         LEAX    4,X           ; salta magic "TH3" + version
 
@@ -39,15 +33,36 @@ START:
         LDD     ,X
         STD     <songLen
 
-        ; wavetableOffset = SONGDATA + 9 + songLen
+        ; Legge N (numero di note), V (numero di volumi), I (numero di strumenti)
+        LEAX    2,X
+        LDA     ,X
+        STA     <N
+        LEAX    1,X
+        LDA     ,X
+        STA     <V
+        LEAX    1,X
+        LDA     ,X
+        STA     <I
+
+        ; --- Calcola wavetableOffset = SONGDATA + 9 + songLen ---
         LDD     #SONGDATA
         ADDD    #9
         ADDD    <songLen
         STD     <wavePtr
 
-        ; --- Imposta frequenza fissa $0100 ---
-        LDD     #$0100
-        STD     <freq
+        ;  --- Calcola freqOffset = wavetableOffset + I * 256 ---
+        LDD     <wavePtr
+        PSHS    D              ; salva wavePtr
+        LDB     <I             ; B = I
+        CLRA                   ; A = 0
+        EXG     A,B            ; A = I, B = 0 → D = I * 256
+        ADDD    ,S++           ; D = wavePtr + I*256
+        STD     <freqPtr
+
+        ; --- Legge la PRIMA frequenza dalla tabella (big-endian) ---
+        LDX     <freqPtr
+        LDD     ,X            ; D = prima frequenza (big-endian)
+        STD     <freq         ; la usa come incremento di fase
 
         ; Azzera fase
         CLR     <phase
@@ -81,20 +96,20 @@ delay:
 ; ---------------------------------------------------------------------------
 InitDAC:
         LDA     DAC_CTRL
-        ANDA    #$FB          ; clear bit 2
+        ANDA    #$FB
         STA     DAC_CTRL
         LDB     #$3F
         STB     DAC_DATA
-        ORA     #$04          ; set bit 2
+        ORA     #$04
         STA     DAC_CTRL
         RTS
 
 ; ---------------------------------------------------------------------------
 ; Fine del codice – i dati della canzone vengono posizionati qui
 ; ---------------------------------------------------------------------------
-CODE_END   EQU   *           ; l'indirizzo corrente (dopo tutte le istruzioni)
+CODE_END   EQU   *
 
-        ORG     CODE_END      ; i dati iniziano subito dopo il codice
+        ORG     CODE_END
 SONGDATA:
         INCLUDEBIN "prova3ch.bin"
 
@@ -103,10 +118,14 @@ SONGDATA:
 ; ---------------------------------------------------------------------------
         ORG     $4000
 
-phase:          RMB 2          ; accumulatore di fase a 16 bit
-freq:           RMB 2          ; incremento di fase (frequenza)
+phase:          RMB 2          ; accumulatore di fase
+freq:           RMB 2          ; frequenza (incremento di fase)
 wavePtr:        RMB 2          ; puntatore alla wavetable
-songLen:        RMB 2          ; lunghezza pattern data (per calcolare offset)
+freqPtr:        RMB 2          ; puntatore alla tabella frequenze
+songLen:        RMB 2          ; lunghezza pattern data
+N:              RMB 1          ; numero di note
+V:              RMB 1          ; numero di volumi
+I:              RMB 1          ; numero di strumenti
 
 ; ---------------------------------------------------------------------------
         END     START
