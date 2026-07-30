@@ -1,9 +1,9 @@
 ; ---------------------------------------------------------------------------
-; test_freq.asm – Legge la frequenza dalla tabella frequenze del file
+; player1ch.asm – Player a 1 canale con lettura pattern e cambio riga
 ; Thomson MO6 / Olivetti PC128 (CPU 6809)
 ;
-; OBBIETTIVO: leggere la prima frequenza dalla tabella frequenze del file binario
-; e usarla per generare il suono. La wavetable è già letta dal file.
+; OBBIETTIVO: leggere le note dal pattern e cambiarle a ogni riga
+; usando il BPM (samplesPerRow).
 ; ---------------------------------------------------------------------------
 
         ORG     $3000
@@ -33,7 +33,7 @@ START:
         LDD     ,X
         STD     <songLen
 
-        ; Legge N (numero di note), V (numero di volumi), I (numero di strumenti)
+        ; Legge N, V, I
         LEAX    2,X
         LDA     ,X
         STA     <N
@@ -50,16 +50,16 @@ START:
         ADDD    <songLen
         STD     <wavePtr
 
-        ;  --- Calcola freqOffset = wavetableOffset + I * 256 ---
+        ; --- freqOffset = wavetableOffset + I * 256 ---
         LDD     <wavePtr
-        PSHS    D              ; salva wavePtr
-        LDB     <I             ; B = I
-        CLRA                   ; A = 0
-        EXG     A,B            ; A = I, B = 0 → D = I * 256
-        ADDD    ,S++           ; D = wavePtr + I*256
+        PSHS    D
+        LDB     <I
+        CLRA
+        EXG     A,B
+        ADDD    ,S++
         STD     <freqPtr
 
-                ; --- volOffset = freqOffset + N * 2 ---
+        ; --- volOffset = freqOffset + N * 2 ---
         LDD     <freqPtr
         PSHS    D
         LDB     <N
@@ -68,37 +68,40 @@ START:
         ADDD    ,S++
         STD     <volPtr
 
-        ; --- Legge la PRIMA frequenza dalla tabella (big-endian) ---
-        LDX     <freqPtr
-        LDD     ,X            ; D = prima frequenza (big-endian)
-        STD     <freq         ; la usa come incremento di fase
+        ; --- patternPtr = SONGDATA + 9 (prima riga) ---
+        LDD     #SONGDATA
+        ADDD    #9
+        STD     <patternPtr
 
-        ;  --- Usa il PRIMO volume (indice compatto 0) ---
-        LDA     #0
-        STA     <volumeIdx
+        ; --- samplesPerRow (es. 1000 campioni per riga a 120 BPM) ---
+        ; In futuro verrà calcolato da Furnace e incluso nel file.
+        LDD     #500
+        STD     <samplesPerRow
+        STD     <rowCounter
+
+        ; --- Legge la prima riga ---
+        JSR     ReadRow
 
         ; Azzera fase
         CLR     <phase
         CLR     <phase+1
 
-
-
 MainLoop:
-        ; --- Aggiorna accumulatore di fase ---
+        ; --- Aggiorna fase ---
         LDD     <phase
         ADDD    <freq
         STD     <phase
 
         ; --- Leggi sample dalla wavetable ---
-        LDX     <wavePtr       ; X = base wavetable
-        LDB     <phase         ; B = byte ALTO di phase (indice 0..255)
-        ABX                    ; X = wavePtr + phaseHi
-        LDA     ,X             ; A = wavetable[phaseHi]
+        LDX     <wavePtr
+        LDB     <phase
+        ABX
+        LDA     ,X             ; A = sample (0..21)
 
         ; --- Applica volume (tabella di lookup) ---
-        LDX     <volPtr       ; X = base tabella volumi
-        LDB     <volumeIdx    ; B = indice compatto (0..V-1)
-        ; B = B * 22
+        LDX     <volPtr
+        LDB     <volumeIdx
+        ; B = B * 22 (come prima)
         LSLB
         STB     <temp
         LSLB
@@ -109,19 +112,70 @@ MainLoop:
         ADDB    <volumeIdx    ; + volumeIdx = *20
         ADDB    <volumeIdx    ; + volumeIdx = *21
         ADDB    <volumeIdx    ; + volumeIdx = *22
-        ABX                 ; X = volPtr + volumeIdx * 22
+        ABX
         LDA     A,X           ; A = volTable[volumeIdx][sample]
 
         ; --- Invia al DAC ---
         STA     DAC_DATA
 
         ; --- Delay per ridurre la frequenza ---
-        LDY     #100
+        LDY     #50
 delay:
         LEAY    -1,Y
         BNE     delay
 
+        ; --- Decrementa contatore riga ---
+        LDD     <rowCounter
+        SUBD    #1
+        STD     <rowCounter
+        BNE     noNewRow
+
+        ; --- Ricarica contatore e leggi prossima riga ---
+        LDD     <samplesPerRow
+        STD     <rowCounter
+        JSR     ReadRow
+
+noNewRow:
         BRA     MainLoop
+
+; ---------------------------------------------------------------------------
+; ReadRow – Legge la riga corrente e aggiorna freq e volumeIdx
+; ---------------------------------------------------------------------------
+ReadRow:
+        LDX     <patternPtr
+
+        ; --- Legge i 4 byte del canale 0 ---
+        LDA     ,X+           ; noteIdx
+        LDB     ,X+           ; instIdx (ignorato)
+        PSHS    A,B
+        LDA     ,X+           ; volIdx
+        STA     <volumeIdx
+        LDB     ,X+           ; cmd (ignorato)
+        PULS    B,A           ; A=noteIdx, B=instIdx
+
+        ; --- Aggiorna frequenza: freqPtr + noteIdx*2 ---
+        LDX     <freqPtr
+        TFR     A,B
+        LSLB
+        ABX
+        LDD     ,X            ; D = frequenza (big-endian)
+        STD     <freq
+
+        ; --- patternPtr += 12 ---
+        LDD     <patternPtr
+        ADDD    #12
+        STD     <patternPtr
+
+        ; --- Controlla fine pattern ---
+        LDD     <patternPtr
+        SUBD    #SONGDATA+9
+        CMPD    <songLen
+        BLO     noReset
+        ; reset all'inizio
+        LDD     #SONGDATA+9
+        STD     <patternPtr
+noReset:
+        RTS
 
 ; ---------------------------------------------------------------------------
 ; Inizializzazione DAC
@@ -150,17 +204,20 @@ SONGDATA:
 ; ---------------------------------------------------------------------------
         ORG     $4000
 
-phase:          RMB 2          ; accumulatore di fase
-freq:           RMB 2          ; frequenza (incremento di fase)
-wavePtr:        RMB 2          ; puntatore alla wavetable
-freqPtr:        RMB 2          ; puntatore alla tabella frequenze     
-volPtr:         RMB 2          ; puntatore alla tabella volumi
-songLen:        RMB 2          ; lunghezza pattern data
-N:              RMB 1          ; numero di note
-V:              RMB 1          ; numero di volumi
-I:              RMB 1          ; numero di strumenti
-volume:         RMB 1
+phase:          RMB 2
+freq:           RMB 2
+wavePtr:        RMB 2
+freqPtr:        RMB 2
+volPtr:         RMB 2
+songLen:        RMB 2
+N:              RMB 1
+V:              RMB 1
+I:              RMB 1
+patternPtr:     RMB 2
+rowCounter:     RMB 2
+samplesPerRow:  RMB 2
+volumeIdx:      RMB 1
 temp:           RMB 1
-volumeIdx       RMB 1
+
 ; ---------------------------------------------------------------------------
         END     START
