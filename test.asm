@@ -59,14 +59,29 @@ START:
         ADDD    ,S++           ; D = wavePtr + I*256
         STD     <freqPtr
 
+                ; --- volOffset = freqOffset + N * 2 ---
+        LDD     <freqPtr
+        PSHS    D
+        LDB     <N
+        LSLB                ; B = N * 2
+        CLRA
+        ADDD    ,S++
+        STD     <volPtr
+
         ; --- Legge la PRIMA frequenza dalla tabella (big-endian) ---
         LDX     <freqPtr
         LDD     ,X            ; D = prima frequenza (big-endian)
         STD     <freq         ; la usa come incremento di fase
 
+        ;  --- Usa il PRIMO volume (indice compatto 0) ---
+        LDA     #0
+        STA     <volumeIdx
+
         ; Azzera fase
         CLR     <phase
         CLR     <phase+1
+
+
 
 MainLoop:
         ; --- Aggiorna accumulatore di fase ---
@@ -80,11 +95,28 @@ MainLoop:
         ABX                    ; X = wavePtr + phaseHi
         LDA     ,X             ; A = wavetable[phaseHi]
 
+        ; --- Applica volume (tabella di lookup) ---
+        LDX     <volPtr       ; X = base tabella volumi
+        LDB     <volumeIdx    ; B = indice compatto (0..V-1)
+        ; B = B * 22
+        LSLB
+        STB     <temp
+        LSLB
+        LSLB
+        LSLB                ; *16
+        ADDB    <temp         ; +2 = *18
+        ADDB    <volumeIdx    ; + volumeIdx = *19
+        ADDB    <volumeIdx    ; + volumeIdx = *20
+        ADDB    <volumeIdx    ; + volumeIdx = *21
+        ADDB    <volumeIdx    ; + volumeIdx = *22
+        ABX                 ; X = volPtr + volumeIdx * 22
+        LDA     A,X           ; A = volTable[volumeIdx][sample]
+
         ; --- Invia al DAC ---
         STA     DAC_DATA
 
         ; --- Delay per ridurre la frequenza ---
-        LDY     #50
+        LDY     #100
 delay:
         LEAY    -1,Y
         BNE     delay
@@ -121,11 +153,14 @@ SONGDATA:
 phase:          RMB 2          ; accumulatore di fase
 freq:           RMB 2          ; frequenza (incremento di fase)
 wavePtr:        RMB 2          ; puntatore alla wavetable
-freqPtr:        RMB 2          ; puntatore alla tabella frequenze
+freqPtr:        RMB 2          ; puntatore alla tabella frequenze     
+volPtr:         RMB 2          ; puntatore alla tabella volumi
 songLen:        RMB 2          ; lunghezza pattern data
 N:              RMB 1          ; numero di note
 V:              RMB 1          ; numero di volumi
 I:              RMB 1          ; numero di strumenti
-
+volume:         RMB 1
+temp:           RMB 1
+volumeIdx       RMB 1
 ; ---------------------------------------------------------------------------
         END     START
