@@ -29,9 +29,25 @@ START:
         LDX     #SONGDATA
         LEAX    4,X           ; salta magic "TH3" + version
 
-        ; Legge songLen (2 byte, big-endian)
+        ; Legge il numero totale di rows (2 byte, big-endian)
         LDD     ,X
-        STD     <songLen
+        STD     <totalRows
+         ; Calcola la lunghezza occupata dai pattern moltiplicando le rows per la dimensione row (12)
+         ; Moltiplica per 4 (due shift a sinistra)
+        ASLB              ; Sposta il bit più significativo di B nel Carry
+        ROLA              ; Ruota A inserendo il Carry di B
+        ASLB              ; Secondo shift di B, bit nel Carry
+        ROLA              ; Secondo shift di A, inserisce il Carry
+        
+        STD   <temp        ; Salva temporaneamente (Valore * 4) nello stack o in RAM
+        
+        ; Moltiplica per altri 2 per ottenere Valore * 8
+        ASLB              ; Terzo shift di B, bit nel Carry
+        ROLA              ; Terzo shift di A, inserisce il Carry
+        
+        ; Somma (Valore * 8) + (Valore * 4)
+        ADDD  <temp        ; Registro D contiene ora il risultato finale (Valore * 12)
+        STD   <songLen   ; Salva il risultato finale a 16 bit
 
         ; Legge N, V, I
         LEAX    2,X
@@ -83,24 +99,31 @@ START:
         JSR     ReadRow
 
         ; Azzera fase
-        CLR     <phase
-        CLR     <phase+1
+        CLR     <phase0
+        CLR     <phase0+1
+        CLR     <phase1
+        CLR     <phase1+1
+        CLR     <phase2
+        CLR     <phase2+1
 
 MainLoop:
+        CLR     <sum
+
+        ; CH0
         ; --- Aggiorna fase ---
-        LDD     <phase
-        ADDD    <freq
-        STD     <phase
+        LDD     <phase0
+        ADDD    <freq0
+        STD     <phase0
 
         ; --- Leggi sample dalla wavetable ---
         LDX     <wavePtr
-        LDB     <phase
+        LDB     <phase0
         ABX
         LDA     ,X             ; A = sample (0..21)
 
         ; --- Applica volume (tabella di lookup) ---
         LDX     <volPtr
-        LDB     <volumeIdx
+        LDB     <volumeIdx0
         ; B = B * 22 (come prima)
         LSLB
         STB     <temp
@@ -108,18 +131,87 @@ MainLoop:
         LSLB
         LSLB                ; *16
         ADDB    <temp         ; +2 = *18
-        ADDB    <volumeIdx    ; + volumeIdx = *19
-        ADDB    <volumeIdx    ; + volumeIdx = *20
-        ADDB    <volumeIdx    ; + volumeIdx = *21
-        ADDB    <volumeIdx    ; + volumeIdx = *22
+        ADDB    <volumeIdx0    ; + volumeIdx = *19
+        ADDB    <volumeIdx0    ; + volumeIdx = *20
+        ADDB    <volumeIdx0    ; + volumeIdx = *21
+        ADDB    <volumeIdx0    ; + volumeIdx = *22
         ABX
         LDA     A,X           ; A = volTable[volumeIdx][sample]
+
+        ADDA    <sum
+        STA     <sum
+
+        ; CH1
+        ; --- Aggiorna fase ---
+        LDD     <phase1
+        ADDD    <freq1
+        STD     <phase1
+
+        ; --- Leggi sample dalla wavetable ---
+        LDX     <wavePtr
+        LDB     <phase1
+        ABX
+        LDA     ,X             ; A = sample (0..21)
+
+        ; --- Applica volume (tabella di lookup) ---
+        LDX     <volPtr
+        LDB     <volumeIdx1
+        ; B = B * 22 (come prima)
+        LSLB
+        STB     <temp
+        LSLB
+        LSLB
+        LSLB                ; *16
+        ADDB    <temp         ; +2 = *18
+        ADDB    <volumeIdx1    ; + volumeIdx = *19
+        ADDB    <volumeIdx1    ; + volumeIdx = *20
+        ADDB    <volumeIdx1    ; + volumeIdx = *21
+        ADDB    <volumeIdx1    ; + volumeIdx = *22
+        ABX
+        LDA     A,X           ; A = volTable[volumeIdx][sample]
+
+        ADDA    <sum
+        STA     <sum
+
+       ; CH2
+        ; --- Aggiorna fase ---
+        LDD     <phase2
+        ADDD    <freq2
+        STD     <phase2
+
+        ; --- Leggi sample dalla wavetable ---
+        LDX     <wavePtr
+        LDB     <phase2
+        ABX
+        LDA     ,X             ; A = sample (0..21)
+
+        ; --- Applica volume (tabella di lookup) ---
+        LDX     <volPtr
+        LDB     <volumeIdx2
+        ; B = B * 22 (come prima)
+        LSLB
+        STB     <temp
+        LSLB
+        LSLB
+        LSLB                ; *16
+        ADDB    <temp         ; +2 = *18
+        ADDB    <volumeIdx2    ; + volumeIdx = *19
+        ADDB    <volumeIdx2    ; + volumeIdx = *20
+        ADDB    <volumeIdx2    ; + volumeIdx = *21
+        ADDB    <volumeIdx2    ; + volumeIdx = *22
+        ABX
+        LDA     A,X           ; A = volTable[volumeIdx][sample]
+
+        ADDA    <sum
+        STA     <sum
+
+      
 
         ; --- Invia al DAC ---
         STA     DAC_DATA
 
         ; --- Delay per ridurre la frequenza ---
-        LDY     #50
+        LDY     #1
 delay:
         LEAY    -1,Y
         BNE     delay
@@ -136,42 +228,70 @@ delay:
         JSR     ReadRow
 
 noNewRow:
-        BRA     MainLoop
+        JMP     MainLoop
 
 ; ---------------------------------------------------------------------------
 ; ReadRow – Legge la riga corrente e aggiorna freq e volumeIdx
 ; ---------------------------------------------------------------------------
 ReadRow:
-        LDX     <patternPtr
+        LDY     <patternPtr      ; Y punta alla riga corrente (NON USARE X PER IL PATTERN)
 
-        ; --- Legge i 4 byte del canale 0 ---
-        LDA     ,X+           ; noteIdx
-        LDB     ,X+           ; instIdx (ignorato)
+        ; --- Canale 0 ---
+        LDA     ,Y+              ; noteIdx CH0
+        LDB     ,Y+              ; instIdx CH0
         PSHS    A,B
-        LDA     ,X+           ; volIdx
-        STA     <volumeIdx
-        LDB     ,X+           ; cmd (ignorato)
-        PULS    B,A           ; A=noteIdx, B=instIdx
+        LDA     ,Y+              ; volIdx CH0
+        STA     <volumeIdx0
+        LDB     ,Y+              ; cmd CH0
+        PULS    B,A              ; A = noteIdx, B = instIdx
 
-        ; --- Aggiorna frequenza: freqPtr + noteIdx*2 ---
         LDX     <freqPtr
         TFR     A,B
         LSLB
         ABX
-        LDD     ,X            ; D = frequenza (big-endian)
-        STD     <freq
+        LDD     ,X
+        STD     <freq0
 
-        ; --- patternPtr += 12 ---
-        LDD     <patternPtr
-        ADDD    #12
-        STD     <patternPtr
+        ; --- Canale 1 ---
+        LDA     ,Y+              ; noteIdx CH1 (Y è ancora al posto giusto!)
+        LDB     ,Y+              ; instIdx CH1
+        PSHS    A,B
+        LDA     ,Y+              ; volIdx CH1
+        STA     <volumeIdx1
+        LDB     ,Y+              ; cmd CH1
+        PULS    B,A
 
-        ; --- Controlla fine pattern ---
+        LDX     <freqPtr
+        TFR     A,B
+        LSLB
+        ABX
+        LDD     ,X
+        STD     <freq1
+
+        ; --- Canale 2 ---
+        LDA     ,Y+              ; noteIdx CH2
+        LDB     ,Y+              ; instIdx CH2
+        PSHS    A,B
+        LDA     ,Y+              ; volIdx CH2
+        STA     <volumeIdx2
+        LDB     ,Y+              ; cmd CH2
+        PULS    B,A
+
+        LDX     <freqPtr
+        TFR     A,B
+        LSLB
+        ABX
+        LDD     ,X
+        STD     <freq2
+
+        ; --- Avanzamento patternPtr (Y ora punta alla riga successiva) ---
+        STY     <patternPtr      ; Salva Y in patternPtr (ha già avanzato di 12 byte)
+
+        ; --- Controllo fine pattern ---
         LDD     <patternPtr
         SUBD    #SONGDATA+9
         CMPD    <songLen
         BLO     noReset
-        ; reset all'inizio
         LDD     #SONGDATA+9
         STD     <patternPtr
 noReset:
@@ -204,11 +324,22 @@ SONGDATA:
 ; ---------------------------------------------------------------------------
         ORG     $4000
 
-phase:          RMB 2
-freq:           RMB 2
+phase0:          RMB 2
+freq0:           RMB 2
+volumeIdx0:      RMB 1
+
+phase1:          RMB 2
+freq1:           RMB 2
+volumeIdx1:      RMB 1
+
+phase2:          RMB 2
+freq2:           RMB 2
+volumeIdx2:      RMB 1
+
 wavePtr:        RMB 2
 freqPtr:        RMB 2
 volPtr:         RMB 2
+totalRows:      RMB 2
 songLen:        RMB 2
 N:              RMB 1
 V:              RMB 1
@@ -216,8 +347,9 @@ I:              RMB 1
 patternPtr:     RMB 2
 rowCounter:     RMB 2
 samplesPerRow:  RMB 2
-volumeIdx:      RMB 1
+
 temp:           RMB 1
+sum:            RMB 1
 
 ; ---------------------------------------------------------------------------
         END     START
