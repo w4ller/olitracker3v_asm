@@ -127,7 +127,7 @@ MainLoop:
         ADDD    <freq0
         STD     <phase0
 
-        LDX     <wavePtr
+        LDX     <waveBase0
         LDB     <phase0
         ABX
         LDA     ,X           ; A = sample
@@ -216,9 +216,17 @@ ReadRow:
         ADDB    <volumeIdx0
         ABX
         STX     <volBase0
-        LDB     ,Y+          ; cmd
+        LDB     ,Y+          ; cmd (non usato)
         PULS    B,A          ; A=noteIdx, B=instIdx
-        ; calcola freq0 (come prima con X)
+
+        ; --- Seleziona wavetable per canale 0 usando instIdx ---
+        LDX     #waveTableAddrs
+        LSLB                 ; B = instIdx * 2 (indice word)
+        ABX                  ; X = &waveTableAddrs[instIdx]
+        LDX     ,X           ; carica l'indirizzo della wavetable
+        STX     <waveBase0   ; salva per il loop di rendering
+
+        ; calcola freq0 = freqPtr[noteIdx]
         LDX     <freqPtr
         TFR     A,B
         LSLB
@@ -333,6 +341,7 @@ SONGDATA:
 phase0:          RMB 2
 freq0:           RMB 2
 volumeIdx0:      RMB 1
+waveBase0:       RMB 2   ; puntatore alla wavetable per canale 0
 
 phase1:          RMB 2
 freq1:           RMB 2
