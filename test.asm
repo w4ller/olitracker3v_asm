@@ -126,11 +126,6 @@ MainLoop:
 
 
         ; CH1
-        ; --- Aggiorna fase ---
-        LDD     <phase1
-        ADDD    <freq1
-        STD     <phase1
-
         ; --- Leggi sample dalla wavetable ---
         LDD     <phase1
         ADDD    <freq1
