@@ -144,7 +144,7 @@ MainLoop:
         ADDD    <freq1
         STD     <phase1
 
-        LDX     <wavePtr
+        LDX     <waveBase1
         LDB     <phase1
         ABX
         LDA     ,X           ; A = sample
@@ -160,7 +160,7 @@ MainLoop:
         ADDD    <freq2
         STD     <phase2
 
-        LDX     <wavePtr
+        LDX     <waveBase2
         LDB     <phase2
         ABX
         LDA     ,X           ; A = sample
@@ -239,7 +239,7 @@ ReadRow:
         LDB     ,Y+          ; instIdx
         PSHS    A,B
         LDA     ,Y+          ; volIdx
-        STA     <volumeIdx1 ; opzionale
+        STA     <volumeIdx1  ; opzionale
         ; calcola volBase0 = volPtr + volIdx*22
         LDX     <volPtr
         TFR     A,B
@@ -250,15 +250,22 @@ ReadRow:
         LSLB
         ADDB    <temp
         ADDB    <volumeIdx1
-
         ADDB    <volumeIdx1
         ADDB    <volumeIdx1
         ADDB    <volumeIdx1
         ABX
         STX     <volBase1
-        LDB     ,Y+          ; cmd
+        LDB     ,Y+          ; cmd (non usato)
         PULS    B,A          ; A=noteIdx, B=instIdx
-        ; calcola freq0 (come prima con X)
+
+        ; --- Seleziona wavetable per canale 0 usando instIdx ---
+        LDX     #waveTableAddrs
+        LSLB                 ; B = instIdx * 2 (indice word)
+        ABX                  ; X = &waveTableAddrs[instIdx]
+        LDX     ,X           ; carica l'indirizzo della wavetable
+        STX     <waveBase1   ; salva per il loop di rendering
+
+        ; calcola freq0 = freqPtr[noteIdx]
         LDX     <freqPtr
         TFR     A,B
         LSLB
@@ -271,26 +278,33 @@ ReadRow:
         LDB     ,Y+          ; instIdx
         PSHS    A,B
         LDA     ,Y+          ; volIdx
-        STA     <volumeIdx2 ; opzionale
+        STA     <volumeIdx2  ; opzionale
         ; calcola volBase0 = volPtr + volIdx*22
         LDX     <volPtr
         TFR     A,B
         LSLB
         STB     <temp
-        LSLB
+1        LSLB
         LSLB
         LSLB
         ADDB    <temp
         ADDB    <volumeIdx2
-
         ADDB    <volumeIdx2
         ADDB    <volumeIdx2
         ADDB    <volumeIdx2
         ABX
         STX     <volBase2
-        LDB     ,Y+          ; cmd
+        LDB     ,Y+          ; cmd (non usato)
         PULS    B,A          ; A=noteIdx, B=instIdx
-        ; calcola freq0 (come prima con X)
+
+        ; --- Seleziona wavetable per canale 0 usando instIdx ---
+        LDX     #waveTableAddrs
+        LSLB                 ; B = instIdx * 2 (indice word)
+        ABX                  ; X = &waveTableAddrs[instIdx]
+        LDX     ,X           ; carica l'indirizzo della wavetable
+        STX     <waveBase2   ; salva per il loop di rendering
+
+        ; calcola freq0 = freqPtr[noteIdx]
         LDX     <freqPtr
         TFR     A,B
         LSLB
@@ -331,7 +345,7 @@ CODE_END   EQU   *
 
         ORG     CODE_END
 SONGDATA:
-        INCLUDEBIN "prova3ch.bin"
+        INCLUDEBIN "prova3ch2.bin"
 
 ; ---------------------------------------------------------------------------
 ; Variabili in Direct Page (allineate a $4000)
@@ -346,10 +360,12 @@ waveBase0:       RMB 2   ; puntatore alla wavetable per canale 0
 phase1:          RMB 2
 freq1:           RMB 2
 volumeIdx1:      RMB 1
+waveBase1:       RMB 2 
 
 phase2:          RMB 2
 freq2:           RMB 2
 volumeIdx2:      RMB 1
+waveBase2:       RMB 2 
 
 wavePtr:        RMB 2
 freqPtr:        RMB 2
