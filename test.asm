@@ -66,6 +66,19 @@ START:
         ADDD    <songLen
         STD     <wavePtr
 
+        ; --- Popola waveTableAddrs con gli indirizzi delle wavetable ---
+        LDX     <wavePtr          ; X = inizio wavetable
+        LDB     <I                ; B = numero di wavetable (almeno 1)
+        LDY     #waveTableAddrs   ; Y punta all'array
+loopWaves:
+        STX     ,Y++              ; salva indirizzo word e incrementa Y di 2
+        LEAX    256,X             ; avanza alla prossima wavetable (256 byte)
+        DECB
+        BNE     loopWaves
+
+        ; --- freqOffset = wavetableOffset + I * 256 ---
+        ; (il resto dell'inizializzazione prosegue invariato)
+
         ; --- freqOffset = wavetableOffset + I * 256 ---
         LDD     <wavePtr
         PSHS    D
@@ -346,5 +359,7 @@ sum:            RMB 1
 volBase0:       RMB 2   ; nuovi puntatori
 volBase1:       RMB 2
 volBase2:       RMB 2
+
+waveTableAddrs:  RMB 32   ; 16 word per indirizzi wavetable
 ; ---------------------------------------------------------------------------
         END     START
