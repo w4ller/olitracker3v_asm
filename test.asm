@@ -107,39 +107,23 @@ START:
         CLR     <phase2+1
 
 MainLoop:
-        CLR     <sum
+        CLR     <sum         ; azzera somma
 
-        ; CH0
-        ; --- Aggiorna fase ---
+        ; ---- CH0 ----
         LDD     <phase0
         ADDD    <freq0
         STD     <phase0
 
-        ; --- Leggi sample dalla wavetable ---
         LDX     <wavePtr
         LDB     <phase0
         ABX
-        LDA     ,X             ; A = sample (0..21)
+        LDA     ,X           ; A = sample
 
-        ; --- Applica volume (tabella di lookup) ---
-        LDX     <volPtr
-        LDB     <volumeIdx0
-        ; B = B * 22 (come prima)
-        LSLB
-        STB     <temp
-        LSLB
-        LSLB
-        LSLB                ; *16
-        ADDB    <temp         ; +2 = *18
-        ADDB    <volumeIdx0    ; + volumeIdx = *19
-        ADDB    <volumeIdx0    ; + volumeIdx = *20
-        ADDB    <volumeIdx0    ; + volumeIdx = *21
-        ADDB    <volumeIdx0    ; + volumeIdx = *22
-        ABX
-        LDA     A,X           ; A = volTable[volumeIdx][sample]
-
+        LDX     <volBase0
+        LDA     A,X          ; A = sample con volume
         ADDA    <sum
         STA     <sum
+
 
         ; CH1
         ; --- Aggiorna fase ---
@@ -148,28 +132,17 @@ MainLoop:
         STD     <phase1
 
         ; --- Leggi sample dalla wavetable ---
+        LDD     <phase1
+        ADDD    <freq1
+        STD     <phase1
+
         LDX     <wavePtr
         LDB     <phase1
         ABX
-        LDA     ,X             ; A = sample (0..21)
+        LDA     ,X           ; A = sample
 
-        ; --- Applica volume (tabella di lookup) ---
-        LDX     <volPtr
-        LDB     <volumeIdx1
-        ; B = B * 22 (come prima)
-        LSLB
-        STB     <temp
-        LSLB
-        LSLB
-        LSLB                ; *16
-        ADDB    <temp         ; +2 = *18
-        ADDB    <volumeIdx1    ; + volumeIdx = *19
-        ADDB    <volumeIdx1    ; + volumeIdx = *20
-        ADDB    <volumeIdx1    ; + volumeIdx = *21
-        ADDB    <volumeIdx1    ; + volumeIdx = *22
-        ABX
-        LDA     A,X           ; A = volTable[volumeIdx][sample]
-
+        LDX     <volBase1
+        LDA     A,X          ; A = sample con volume
         ADDA    <sum
         STA     <sum
 
@@ -179,29 +152,13 @@ MainLoop:
         ADDD    <freq2
         STD     <phase2
 
-        ; --- Leggi sample dalla wavetable ---
         LDX     <wavePtr
         LDB     <phase2
         ABX
-        LDA     ,X             ; A = sample (0..21)
+        LDA     ,X           ; A = sample
 
-        ; --- Applica volume (tabella di lookup) ---
-        LDX     <volPtr
-        LDB     <volumeIdx2
-        ; B = B * 22 (come prima)
-        LSLB
-        STB     <temp
-        LSLB
-        LSLB
-        LSLB                ; *16
-        ADDB    <temp         ; +2 = *18
-        ADDB    <volumeIdx2    ; + volumeIdx = *19
-        ADDB    <volumeIdx2    ; + volumeIdx = *20
-        ADDB    <volumeIdx2    ; + volumeIdx = *21
-        ADDB    <volumeIdx2    ; + volumeIdx = *22
-        ABX
-        LDA     A,X           ; A = volTable[volumeIdx][sample]
-
+        LDX     <volBase2
+        LDA     A,X          ; A = sample con volume
         ADDA    <sum
         STA     <sum
 
@@ -209,12 +166,6 @@ MainLoop:
 
         ; --- Invia al DAC ---
         STA     DAC_DATA
-
-        ; --- Delay per ridurre la frequenza ---
-        LDY     #1
-delay:
-        LEAY    -1,Y
-        BNE     delay
 
         ; --- Decrementa contatore riga ---
         LDD     <rowCounter
@@ -237,14 +188,29 @@ ReadRow:
         LDY     <patternPtr      ; Y punta alla riga corrente (NON USARE X PER IL PATTERN)
 
         ; --- Canale 0 ---
-        LDA     ,Y+              ; noteIdx CH0
-        LDB     ,Y+              ; instIdx CH0
+        LDA     ,Y+          ; noteIdx
+        LDB     ,Y+          ; instIdx
         PSHS    A,B
-        LDA     ,Y+              ; volIdx CH0
-        STA     <volumeIdx0
-        LDB     ,Y+              ; cmd CH0
-        PULS    B,A              ; A = noteIdx, B = instIdx
-
+        LDA     ,Y+          ; volIdx
+        STA     <volumeIdx0  ; opzionale
+        ; calcola volBase0 = volPtr + volIdx*22
+        LDX     <volPtr
+        TFR     A,B
+        LSLB
+        STB     <temp
+        LSLB
+        LSLB
+        LSLB
+        ADDB    <temp
+        ADDB    <volumeIdx0
+        ADDB    <volumeIdx0
+        ADDB    <volumeIdx0
+        ADDB    <volumeIdx0
+        ABX
+        STX     <volBase0
+        LDB     ,Y+          ; cmd
+        PULS    B,A          ; A=noteIdx, B=instIdx
+        ; calcola freq0 (come prima con X)
         LDX     <freqPtr
         TFR     A,B
         LSLB
@@ -253,14 +219,30 @@ ReadRow:
         STD     <freq0
 
         ; --- Canale 1 ---
-        LDA     ,Y+              ; noteIdx CH1 (Y è ancora al posto giusto!)
-        LDB     ,Y+              ; instIdx CH1
+        LDA     ,Y+          ; noteIdx
+        LDB     ,Y+          ; instIdx
         PSHS    A,B
-        LDA     ,Y+              ; volIdx CH1
-        STA     <volumeIdx1
-        LDB     ,Y+              ; cmd CH1
-        PULS    B,A
+        LDA     ,Y+          ; volIdx
+        STA     <volumeIdx1 ; opzionale
+        ; calcola volBase0 = volPtr + volIdx*22
+        LDX     <volPtr
+        TFR     A,B
+        LSLB
+        STB     <temp
+        LSLB
+        LSLB
+        LSLB
+        ADDB    <temp
+        ADDB    <volumeIdx1
 
+        ADDB    <volumeIdx1
+        ADDB    <volumeIdx1
+        ADDB    <volumeIdx1
+        ABX
+        STX     <volBase1
+        LDB     ,Y+          ; cmd
+        PULS    B,A          ; A=noteIdx, B=instIdx
+        ; calcola freq0 (come prima con X)
         LDX     <freqPtr
         TFR     A,B
         LSLB
@@ -269,14 +251,30 @@ ReadRow:
         STD     <freq1
 
         ; --- Canale 2 ---
-        LDA     ,Y+              ; noteIdx CH2
-        LDB     ,Y+              ; instIdx CH2
+        LDA     ,Y+          ; noteIdx
+        LDB     ,Y+          ; instIdx
         PSHS    A,B
-        LDA     ,Y+              ; volIdx CH2
-        STA     <volumeIdx2
-        LDB     ,Y+              ; cmd CH2
-        PULS    B,A
+        LDA     ,Y+          ; volIdx
+        STA     <volumeIdx2 ; opzionale
+        ; calcola volBase0 = volPtr + volIdx*22
+        LDX     <volPtr
+        TFR     A,B
+        LSLB
+        STB     <temp
+        LSLB
+        LSLB
+        LSLB
+        ADDB    <temp
+        ADDB    <volumeIdx2
 
+        ADDB    <volumeIdx2
+        ADDB    <volumeIdx2
+        ADDB    <volumeIdx2
+        ABX
+        STX     <volBase2
+        LDB     ,Y+          ; cmd
+        PULS    B,A          ; A=noteIdx, B=instIdx
+        ; calcola freq0 (come prima con X)
         LDX     <freqPtr
         TFR     A,B
         LSLB
@@ -350,6 +348,8 @@ samplesPerRow:  RMB 2
 
 temp:           RMB 1
 sum:            RMB 1
-
+volBase0:       RMB 2   ; nuovi puntatori
+volBase1:       RMB 2
+volBase2:       RMB 2
 ; ---------------------------------------------------------------------------
         END     START
