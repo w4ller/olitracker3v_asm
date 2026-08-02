@@ -104,7 +104,7 @@ loopWaves:
 
         ; --- samplesPerRow (es. 1000 campioni per riga a 120 BPM) ---
         ; In futuro verrà calcolato da Furnace e incluso nel file.
-        LDD     #500
+        LDD     #700
         STD     <samplesPerRow
         STD     <rowCounter
 
@@ -344,8 +344,7 @@ InitDAC:
 CODE_END   EQU   *
 
         ORG     CODE_END
-SONGDATA:
-        INCLUDEBIN "prova3ch2.bin"
+
 
 ; ---------------------------------------------------------------------------
 ; Variabili in Direct Page (allineate a $4000)
@@ -387,4 +386,8 @@ volBase2:       RMB 2
 
 waveTableAddrs:  RMB 32   ; 16 word per indirizzi wavetable
 ; ---------------------------------------------------------------------------
+
+        ORG     $6000
+SONGDATA:
+        INCLUDEBIN "bobble.bin"
         END     START
