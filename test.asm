@@ -119,9 +119,8 @@ loopWaves:
         CLR     <phase2
         CLR     <phase2+1
 
+        LDU     <samplesPerRow   ; contatore righe in U
 MainLoop:
-        CLR     <sum         ; azzera somma
-
         ; ---- CH0 ----
         LDD     <phase0
         ADDD    <freq0
@@ -134,12 +133,9 @@ MainLoop:
 
         LDX     <volBase0
         LDA     A,X          ; A = sample con volume
-        ADDA    <sum
-        STA     <sum
+        STA     <sum         ; primo canale: scrive diretto, niente CLR né ADDA
 
-
-        ; CH1
-        ; --- Leggi sample dalla wavetable ---
+        ; ---- CH1 ----
         LDD     <phase1
         ADDD    <freq1
         STD     <phase1
@@ -147,15 +143,14 @@ MainLoop:
         LDX     <waveBase1
         LDB     <phase1
         ABX
-        LDA     ,X           ; A = sample
+        LDA     ,X
 
         LDX     <volBase1
-        LDA     A,X          ; A = sample con volume
+        LDA     A,X
         ADDA    <sum
         STA     <sum
 
-       ; CH2
-        ; --- Aggiorna fase ---
+        ; ---- CH2 ----
         LDD     <phase2
         ADDD    <freq2
         STD     <phase2
@@ -163,30 +158,23 @@ MainLoop:
         LDX     <waveBase2
         LDB     <phase2
         ABX
-        LDA     ,X           ; A = sample
+        LDA     ,X
 
         LDX     <volBase2
-        LDA     A,X          ; A = sample con volume
-        ADDA    <sum
-        STA     <sum
-
-      
+        LDA     A,X
+        ADDA    <sum         ; ultimo canale: risultato già in A, niente STA <sum
 
         ; --- Invia al DAC ---
         STA     DAC_DATA
 
-        ; --- Decrementa contatore riga ---
-        LDD     <rowCounter
-        SUBD    #1
-        STD     <rowCounter
-        BNE     noNewRow
+        ; --- Contatore riga in U ---
+        LEAU    -1,U
+        CMPU    #$0000
+        BNE     MainLoop
 
         ; --- Ricarica contatore e leggi prossima riga ---
-        LDD     <samplesPerRow
-        STD     <rowCounter
+        LDU     <samplesPerRow
         JSR     ReadRow
-
-noNewRow:
         JMP     MainLoop
 
 ; ---------------------------------------------------------------------------
@@ -389,5 +377,5 @@ waveTableAddrs:  RMB 32   ; 16 word per indirizzi wavetable
 
         ORG     $6000
 SONGDATA:
-        INCLUDEBIN "bobble.bin"
+        INCLUDEBIN "c3.bin"
         END     START
