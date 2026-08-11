@@ -893,87 +893,438 @@ The format is designed to:
 - Keep instrument data contiguous as fixed-size 256-byte wavetables.
 - Preserve native big-endian 16-bit ordering for direct use on 6809 systems.
 
+# Thomson 3-Channel Binary Song Format
+
 ## File Layout
 
-A `thomson3ch.bin` file contains five sections in this exact order:
+A `thomson3ch.bin` file contains the following sections in this exact order:
 
 | Section | Size | Description |
-|---------|------|-------------|
-| Header | 9 bytes | File identifier and table sizes |
-| Pattern Data | `totalRows × 12` bytes | Three channels, four bytes per channel, one row at a time |
+|---|---:|---|
+| Header | 18 bytes | File identifier, version, counts, and section offsets |
+| Order Table | `orderCount × 4` bytes | Pattern selection for the three channels and effective order length |
+| Pattern Directory | Variable | Relative offsets and physical lengths for channel patterns |
+| Pattern Data | Variable | Unique channel-specific pattern data |
 | Wavetables | `I × 256` bytes | One 256-byte wavetable per instrument used |
 | Frequency Table | `N × 2` bytes | Big-endian 16-bit frequency values |
-| Volume Table | `V` bytes | Raw volume values used by the song |
+| Volume Table | `V × 22` bytes | Expanded volume lookup tables |
 
-### Summary Formula
+All multi-byte integer values are stored in **big-endian** order.
 
-```text
-fileSize = 9 + songLen + (I × 256) + (N × 2) + V
-songLen  = totalRows × 12
-```
+All offsets stored in the file are **relative offsets from the beginning of the binary file**, represented by `SONGDATA` in the assembly player.
 
-## Header
+At initialization time, the assembly player converts these relative offsets into absolute memory addresses by adding `#SONGDATA`.
 
-The header is always 9 bytes long.
+## File Size
 
-| Offset | Size | Name | Description |
-|--------|------|------|-------------|
-| 0x00 | 4 | Magic + version | ASCII `TH3` followed by version byte `0x01` |
-| 0x04 | 2 | Song length | Pattern data size in bytes, big-endian |
-| 0x06 | 1 | `N` | Number of notes used in the song |
-| 0x07 | 1 | `V` | Number of volume values used in the song |
-| 0x08 | 1 | `I` | Number of instruments used in the song |
-
-### Header Bytes
+The file size is:
 
 ```text
-54 48 33 01 ss ss NN VV II
+fileSize =
+    headerSize
+  + orderTableSize
+  + patternDirectorySize
+  + patternDataSize
+  + (I × 256)
+  + (N × 2)
+  + (V × 22)
 ```
 
 Where:
 
-- `54 48 33` is ASCII `T`, `H`, `3`
-- `01` is format version 1
-- `ss ss` is `songLen` in big-endian order
-- `NN` is the number of used notes
-- `VV` is the number of used volumes
-- `II` is the number of used instruments
+```text
+headerSize      = 18
+orderTableSize  = orderCount × 4
+patternDataSize = sum of all physical pattern sizes
+```
+
+The total playback length is not stored as one global value. It is calculated as:
+
+```text
+totalPlaybackRows =
+    sum of orderEntry.playLength for every order
+```
+
+## Header
+
+The header is always 18 bytes long.
+
+| Offset | Size | Name | Description |
+|---:|---:|---|---|
+| `0x00` | 3 | Magic | ASCII `TH3` |
+| `0x03` | 1 | Version | Format version, currently `0x02` |
+| `0x04` | 2 | `orderCount` | Number of entries in the order table |
+| `0x06` | 1 | `patternCountCh0` | Number of patterns in channel 0 directory |
+| `0x07` | 1 | `patternCountCh1` | Number of patterns in channel 1 directory |
+| `0x08` | 1 | `patternCountCh2` | Number of patterns in channel 2 directory |
+| `0x09` | 1 | `N` | Number of used notes |
+| `0x0A` | 1 | `V` | Number of used volume levels |
+| `0x0B` | 1 | `I` | Number of used instruments |
+
+### Header Bytes
+
+```text
+54 48 33 02
+OO OO
+P0 P1 P2
+OT OT
+PD PD
+PT PT
+NN VV II
+```
+
+Where:
+
+- `54 48 33` is ASCII `T`, `H`, `3`;
+- `02` is format version 2;
+- `OO OO` is `orderCount`, big-endian;
+- `P0`, `P1`, and `P2` are the pattern counts for channels 0, 1, and 2;
+- `OT OT` is the relative offset of the order table;
+- `PD PD` is the relative offset of the pattern directory;
+- `PT PT` is the relative offset of the pattern data;
+- `NN` is the number of used notes;
+- `VV` is the number of used volume levels;
+- `II` is the number of used instruments.
+
+The offsets are measured from the first byte of the file:
+
+```text
+relativeOffset = filePosition - fileStart
+```
+
+At runtime:
+
+```text
+absoluteAddress = SONGDATA + relativeOffset
+```
+
+## Order Table
+
+The order table contains one entry for every musical order.
+
+Each entry is exactly 4 bytes long:
+
+```text
+OrderEntry = Ch0PatternId
+           + Ch1PatternId
+           + Ch2PatternId
+           + PlayLength
+```
+
+### Order Entry Layout
+
+| Byte | Field | Description |
+|---:|---|---|
+| 0 | `ch0PatternId` | Pattern ID used by channel 0 |
+| 1 | `ch1PatternId` | Pattern ID used by channel 1 |
+| 2 | `ch2PatternId` | Pattern ID used by channel 2 |
+| 3 | `playLength` | Number of rows played for this order |
+
+Example:
+
+```text
+Order  Ch0  Ch1  Ch2  PlayLength
+  00    00   00   00      48
+  01    00   00   01      48
+  02    01   01   00      64
+  03    00   00   00      32
+```
+
+`playLength` is common to all three channels.
+
+For every order, the exporter must guarantee:
+
+```text
+playLength <= physicalLength(ch0Pattern)
+playLength <= physicalLength(ch1Pattern)
+playLength <= physicalLength(ch2Pattern)
+```
+
+The three physical patterns may be longer than `playLength`, but they must never be shorter.
+
+The same pattern may be referenced by multiple orders and may be played with different `playLength` values.
+
+For example:
+
+```text
+Pattern 00 physical length: 64 rows
+
+Order 00: Pattern 00, playLength 48
+Order 01: Pattern 00, playLength 64
+Order 02: Pattern 00, playLength 32
+```
+
+## Pattern Directory
+
+The pattern directory contains three independent subdirectories, one for each channel:
+
+```text
+Channel 0 Pattern Directory
+Channel 1 Pattern Directory
+Channel 2 Pattern Directory
+```
+
+Pattern IDs are indexes into the directory of the corresponding channel.
+
+Each directory entry is exactly 3 bytes long:
+
+```text
+PatternEntry = dataOffset + physicalLength
+```
+
+### Pattern Directory Entry
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| `0x00` | 2 | `dataOffset` | Relative offset of the pattern data |
+| `0x02` | 1 | `physicalLength` | Number of rows physically stored |
+
+The offset is relative to the beginning of the binary file.
+
+At runtime, the player converts it to an absolute address:
+
+```text
+patternAddress = SONGDATA + dataOffset
+```
+
+`physicalLength` is the actual number of rows stored for that pattern. It is used by the exporter and may be used for validation by the player.
+
+The order table controls the effective playback length through `playLength`.
+
+### Pattern Directory Size
+
+```text
+patternDirectorySize =
+    (patternCountCh0
+   + patternCountCh1
+   + patternCountCh2) × 3
+```
+
+A pattern ID is local to its channel. Therefore, channel 0 pattern `00` and channel 1 pattern `00` may refer to different data blocks.
 
 ## Pattern Data
 
-Pattern data begins immediately after the 9-byte header.
-Each row is exactly 12 bytes long and contains three channels of four bytes each.
+Pattern data is stored as unique, channel-specific pattern blocks.
+
+A pattern block contains one 4-byte record for each physical row:
+
+```text
+PatternData = Row[0] + Row[1] + ... + Row[physicalLength - 1]
+```
+
+Each row is exactly 4 bytes:
+
+```text
+Row = NoteIndex
+    + InstrumentIndex
+    + VolumeIndex
+    + Command
+```
 
 ### Per-Row Layout
 
-```text
-Row = Ch0[4] + Ch1[4] + Ch2[4]
-```
-
-### Per-Channel Layout
-
 | Byte | Field | Range | Meaning |
-|------|-------|-------|---------|
-| 0 | Note index | `0` to `N-1` | Index into the Frequency Table |
-| 1 | Instrument index | `0` to `I-1` | Selects which wavetable to use |
-| 2 | Volume index | `0` to `V-1` | Index into the Volume Table |
+|---:|---|---|---|
+| 0 | Note index | `0` to `N-1` | Index into the frequency table |
+| 1 | Instrument index | `0` to `I-1` | Selects the wavetable |
+| 2 | Volume index | `0` to `V-1` | Index into the volume table |
 | 3 | Command/effect | Reserved | Currently `0` |
 
-### Row Size
+The physical size of a pattern is:
 
 ```text
-3 channels × 4 bytes = 12 bytes per row
+patternSize = physicalLength × 4
 ```
 
-### Playback Interpretation
+Unlike the previous flat format, the three channels are not interleaved inside a single row. Each channel pattern is stored in its own data block.
 
-A player reads rows sequentially.
-For each channel, the note, instrument, and volume bytes are lookup-table indices rather than raw playback values.
+This allows the same channel pattern to be reused by multiple orders without duplicating its rows.
+
+### Pattern Length and `0D00`
+
+Furnace patterns have a fixed physical length, normally 64 rows in this format.
+
+The exporter may shorten the effective playback length when it encounters the `0D00` effect.
+
+If `0D00` occurs at row index `r`, using zero-based indexing:
+
+```text
+playLength = r + 1
+```
+
+The row containing `0D00` is included in playback.
+
+The `0D00` command is an export-time control marker. It does not need to be interpreted by the assembly player.
+
+If the same pattern is used with both short and long playback lengths, the physical pattern data must contain enough rows for the longest use:
+
+```text
+physicalLength(pattern) =
+    maximum playLength among all its uses
+```
+
+## Runtime Relocation
+
+The binary contains relative offsets so that it can be loaded at any address.
+
+The assembly player defines the actual load address through `SONGDATA`:
+
+```asm
+        ORG     $6000
+
+SONGDATA:
+        INCLUDEBIN "thomson3ch.bin"
+```
+
+The player must relocate the pattern directory before starting playback.
+
+For every pattern-directory entry:
+
+```text
+absoluteAddress = SONGDATA + dataOffset
+```
+
+The resulting absolute address may be written back into the same entry, replacing the original relative offset.
+
+Conceptually:
+
+```asm
+        LDD     ,X
+        ADDD    #SONGDATA
+        STD     ,X
+```
+
+After relocation, the directory contains absolute pointers usable directly by the player.
+
+The order table itself continues to contain pattern IDs and `playLength` values. When an order is loaded, the player resolves each pattern ID through the corresponding relocated channel directory.
+
+### Runtime State
+
+The player maintains:
+
+```text
+currentPtrCh0
+currentPtrCh1
+currentPtrCh2
+rowRemain
+orderIndex
+```
+
+At the beginning of an order:
+
+```text
+currentPtrCh0 = relocatedDirectoryCh0[ch0PatternId]
+currentPtrCh1 = relocatedDirectoryCh1[ch1PatternId]
+currentPtrCh2 = relocatedDirectoryCh2[ch2PatternId]
+rowRemain     = playLength
+```
+
+For every row:
+
+```text
+read one row from currentPtrCh0
+read one row from currentPtrCh1
+read one row from currentPtrCh2
+
+currentPtrCh0 += 4
+currentPtrCh1 += 4
+currentPtrCh2 += 4
+
+rowRemain--
+```
+
+When `rowRemain` reaches zero, the player advances to the next order and loads its three pattern pointers and its new `playLength`.
 
 ## Wavetables
 
 The wavetable section contains one 256-byte wavetable for each instrument used in the song.
-The total size of this section is `I × 256` bytes.
+
+The total size is:
+
+```text
+wavetableSize = I × 256
+```
+
+Wavetables are stored consecutively:
+
+```text
+Wavetable 0: 256 bytes
+Wavetable 1: 256 bytes
+...
+Wavetable I-1: 256 bytes
+```
+
+The instrument index stored in a pattern row selects a wavetable from this section.
+
+## Frequency Table
+
+The frequency table contains `N` big-endian 16-bit values.
+
+The total size is:
+
+```text
+frequencyTableSize = N × 2
+```
+
+For note index `n`:
+
+```text
+frequencyAddress = frequencyTableBase + (n × 2)
+```
+
+Each value is stored as:
+
+```text
+highByte lowByte
+```
+
+## Volume Table
+
+The volume table contains one 22-byte expanded lookup table for each used volume level.
+
+The total size is:
+
+```text
+volumeTableSize = V × 22
+```
+
+For volume index `v`:
+
+```text
+volumeAddress = volumeTableBase + (v × 22)
+```
+
+Each volume entry contains 22 precomputed values used by the sample mixer.
+
+The volume table is therefore not a list of raw one-byte volume values:
+
+```text
+VolumeTable = Volume[0] + Volume[1] + ... + Volume[V-1]
+Volume[i]   = 22 bytes
+```
+
+## Format Requirements
+
+The exporter must guarantee that:
+
+- all multi-byte values are big-endian;
+- all offsets are relative to the first byte of the binary;
+- `orderCount` matches the number of order entries;
+- each pattern ID is valid for its channel;
+- every `playLength` is greater than zero;
+- every `playLength` is less than or equal to the physical length of all three referenced patterns;
+- the pattern containing a `0D00` effect is exported with the correct effective `playLength`;
+- the pattern data contains all rows required by the longest use of each pattern;
+- the player relocates all pattern offsets before the first row is read;
+- the player never treats a relative offset as an absolute address.
+
+This format replaces the previous flat `totalRows × 12` pattern section. The old version stored every expanded song row as:
+
+```text
+Ch0[4] + Ch1[4] + Ch2[4]
+```
+
+The new version stores each unique channel pattern once and uses the order table to select and repeat patterns.
 
 ### Rules
 
