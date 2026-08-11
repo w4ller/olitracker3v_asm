@@ -176,8 +176,8 @@ MainLoop:
         ABX
         LDA     ,X
 
-       ; LDX     <volBase0
-       ; LDA     A,X
+        LDX     <volBase0
+        LDA     A,X
         STA     <sum
 
         ; ---- Canale 1 ----
@@ -190,8 +190,8 @@ MainLoop:
         ABX
         LDA     ,X
 
-       ; LDX     <volBase1
-       ; LDA     A,X
+        LDX     <volBase1
+        LDA     A,X
         ADDA    <sum
         STA     <sum
 
@@ -205,8 +205,8 @@ MainLoop:
         ABX
         LDA     ,X
 
-        ;LDX     <volBase2
-        ;LDA     A,X
+        LDX     <volBase2
+        LDA     A,X
         ADDA    <sum
 
         ; --- Invia al DAC ---
