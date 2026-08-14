@@ -1,5 +1,6 @@
 ; ---------------------------------------------------------------------------
 ; player3ch.asm – Player a 3 canali con formato TH3 v2 (senza offset)
+; Supporto per righe ripetute (repeat count nel byte cmd)
 ; Thomson MO6 / Olivetti PC128 (CPU 6809)
 ; ---------------------------------------------------------------------------
 
@@ -140,7 +141,14 @@ loopWaves:
         BNE     loopWaves
 
         ; ----------------------------------------------------------------
-        ; 5. Inizializza ordine corrente e carica primo ordine
+        ; 5. Inizializza contatori repeat a zero
+        ; ----------------------------------------------------------------
+        CLR     <repeatCnt0
+        CLR     <repeatCnt1
+        CLR     <repeatCnt2
+
+        ; ----------------------------------------------------------------
+        ; 6. Inizializza ordine corrente e carica primo ordine
         ; ----------------------------------------------------------------
         LDX     <orderPtr
         JSR     LoadOrderFromX
@@ -162,7 +170,7 @@ loopWaves:
         JSR     NextRow
 
         ; ----------------------------------------------------------------
-        ; 6. Loop principale di campionamento
+        ; 7. Loop principale di campionamento
         ; ----------------------------------------------------------------
         LDU     <samplesPerRow
 MainLoop:
@@ -265,11 +273,17 @@ relocLoop:
         BNE     relocLoop
 
         RTS
+
 ; ---------------------------------------------------------------------------
 ; LoadOrderFromX – Carica un ordine da X e imposta i puntatori pattern
 ; Input:  X = puntatore all'entry dell'ordine (4 byte)
 ; ---------------------------------------------------------------------------
 LoadOrderFromX:
+        ; Azzera i contatori repeat per il nuovo ordine
+        CLR     <repeatCnt0
+        CLR     <repeatCnt1
+        CLR     <repeatCnt2
+
         ; Legge i tre pattern ID e playLength
         LDA     ,X+
         STA     <patId0
@@ -350,94 +364,177 @@ noWrap:
         RTS
 
 ; ---------------------------------------------------------------------------
-; NextRow – Legge la riga corrente da ciascun pattern
+; NextRow – Legge la riga corrente da ciascun pattern con supporto repeat
+; 
+; Ogni riga del pattern è composta da 4 byte:
+;   byte 0: noteIdx
+;   byte 1: instIdx
+;   byte 2: volIdx
+;   byte 3: cmd (repeat count)
+;
+; Se cmd > 0, la riga viene ripetuta cmd+1 volte.
+; Il contatore repeatCnt viene decrementato a ogni chiamata.
+; Quando raggiunge 0, si passa alla riga successiva.
 ; ---------------------------------------------------------------------------
 NextRow:
         ; ---- Canale 0 ----
-        LDX     <patternPtr0
-        LDA     ,X+           ; noteIdx
-        LDB     ,X+           ; instIdx
-        PSHS    A,B
-        LDA     ,X+           ; volIdx
-        LDB     #22
-        MUL                    ; D = volIdx * 22
-        ADDD    <volPtr
-        STD     <volBase0
-        LDB     ,X+           ; cmd (ignorato)
-        STX     <patternPtr0
-        PULS    B,A           ; A = noteIdx, B = instIdx
+        LDA     <repeatCnt0
+        BNE     skipRead0
 
-        ; waveBase0 = waveTableAddrs[instIdx]
+        ; Legge un nuovo record compresso
+        LDX     <patternPtr0
+
+        LDA     ,X+
+        STA     <tempNote0
+
+        LDB     ,X+
+        STB     <tempInst0
+
+        LDA     ,X+
+        STA     <tempVol0
+
+        LDB     ,X+
+        STB     <repeatCnt0
+
+        ; X punta al record successivo
+        STX     <patternPtr0
+
+        ; Lookup wavetable
         LDX     #waveTableAddrs
+        LDB     <tempInst0
         LSLB
         ABX
         LDX     ,X
         STX     <waveBase0
 
-        ; freq0 = freqPtr[noteIdx]
+        ; Lookup frequenza
         LDX     <freqPtr
+        LDA     <tempNote0
         TFR     A,B
         LSLB
         ABX
         LDD     ,X
         STD     <freq0
 
-        ; ---- Canale 1 ----
-        LDX     <patternPtr1
-        LDA     ,X+
-        LDB     ,X+
-        PSHS    A,B
-        LDA     ,X+
+        ; Lookup volume
+        LDA     <tempVol0
         LDB     #22
         MUL
         ADDD    <volPtr
-        STD     <volBase1
-        LDB     ,X+
-        STX     <patternPtr1
-        PULS    B,A
+        STD     <volBase0
 
-          ; waveBase1 = waveTableAddrs[instIdx]
+        BRA     doneCh0
+
+skipRead0:
+        DEC     <repeatCnt0
+
+doneCh0:
+
+        ; ---- Canale 1 ----
+        LDA     <repeatCnt1
+        BNE     skipRead1
+
+        ; Legge un nuovo record compresso
+        LDX     <patternPtr1
+
+        LDA     ,X+
+        STA     <tempNote1
+
+        LDB     ,X+
+        STB     <tempInst1
+
+        LDA     ,X+
+        STA     <tempVol1
+
+        LDB     ,X+
+        STB     <repeatCnt1
+
+        ; X punta al record successivo
+        STX     <patternPtr1
+
+        ; Lookup wavetable
         LDX     #waveTableAddrs
+        LDB     <tempInst1
         LSLB
         ABX
         LDX     ,X
         STX     <waveBase1
 
-        ; freq0 = freqPtr[noteIdx]
+        ; Lookup frequenza
         LDX     <freqPtr
+        LDA     <tempNote1
         TFR     A,B
         LSLB
         ABX
         LDD     ,X
         STD     <freq1
 
-        ; ---- Canale 2 ----
-        LDX     <patternPtr2
-        LDA     ,X+
-        LDB     ,X+
-        PSHS    A,B
-        LDA     ,X+
+        ; Lookup volume
+        LDA     <tempVol1
         LDB     #22
         MUL
         ADDD    <volPtr
-        STD     <volBase2
+        STD     <volBase1
+
+        BRA     doneCh1
+
+skipRead1:
+        DEC     <repeatCnt1
+
+doneCh1:
+
+        ; ---- Canale 2 ----
+        LDA     <repeatCnt2
+        BNE     skipRead2
+
+        ; Legge un nuovo record compresso
+        LDX     <patternPtr2
+
+        LDA     ,X+
+        STA     <tempNote2
+
         LDB     ,X+
+        STB     <tempInst2
+
+        LDA     ,X+
+        STA     <tempVol2
+
+        LDB     ,X+
+        STB     <repeatCnt2
+
+        ; X punta al record successivo
         STX     <patternPtr2
-        PULS    B,A
-    ; waveBase2 = waveTableAddrs[instIdx]
+
+        ; Lookup wavetable
         LDX     #waveTableAddrs
+        LDB     <tempInst2
         LSLB
         ABX
         LDX     ,X
         STX     <waveBase2
 
-        ; freq0 = freqPtr[noteIdx]
+        ; Lookup frequenza
         LDX     <freqPtr
+        LDA     <tempNote2
         TFR     A,B
         LSLB
         ABX
         LDD     ,X
         STD     <freq2
+
+        ; Lookup volume
+        LDA     <tempVol2
+        LDB     #22
+        MUL
+        ADDD    <volPtr
+        STD     <volBase2
+
+        BRA     doneCh2
+
+skipRead2:
+        DEC     <repeatCnt2
+
+doneCh2:
 
         ; ---- Decrementa rowRemain e, se zero, carica nuovo ordine ----
         DEC     <rowRemain
@@ -514,7 +611,23 @@ patId1:          RMB 1
 patId2:          RMB 1
 sum:             RMB 1
 dirPtr:          RMB 2
-patRemaining:   RMB 1
+patRemaining:    RMB 1
+
+; Variabili per il supporto repeat
+repeatCnt0:      RMB 1
+repeatCnt1:      RMB 1
+repeatCnt2:      RMB 1
+
+; Variabili temporanee per la lettura delle righe
+tempNote0:       RMB 1
+tempInst0:       RMB 1
+tempVol0:        RMB 1
+tempNote1:       RMB 1
+tempInst1:       RMB 1
+tempVol1:        RMB 1
+tempNote2:       RMB 1
+tempInst2:       RMB 1
+tempVol2:        RMB 1
 
 waveTableAddrs:  RMB 32         ; I word (max 16 wavetable)
 
@@ -523,6 +636,6 @@ waveTableAddrs:  RMB 32         ; I word (max 16 wavetable)
 ; ---------------------------------------------------------------------------
         ORG     $6000
 SONGDATA:
-        INCLUDEBIN "barbarianintro0.2.bin"
+        INCLUDEBIN "trequarti1shirt.bin"
 
         END     START
