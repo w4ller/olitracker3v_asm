@@ -1,9 +1,3 @@
-; ---------------------------------------------------------------------------
-; player3ch.asm – Player a 3 canali con formato TH3 v2 (senza offset)
-; Supporto per righe ripetute (repeat count nel byte cmd)
-; Thomson MO6 / Olivetti PC128 (CPU 6809)
-; ---------------------------------------------------------------------------
-
         ORG     $3000
 
 ; ---------------------------------------------------------------------------
@@ -17,6 +11,7 @@ DAC_DATA   EQU   $A7CD      ; dati DAC (6 bit)
 ; ---------------------------------------------------------------------------
 START:
         ; Imposta DP = $40 per accesso veloce
+        ORCC     #$50
         LDA     #$40
         TFR     A,DP
 
@@ -24,10 +19,10 @@ START:
         JSR     InitDAC
 
         ; ----------------------------------------------------------------
-        ; 1. Parsing header (12 byte senza offset)
+        ; 1. Parsing header (14 byte versione 3)
         ; ----------------------------------------------------------------
         LDX     #SONGDATA
-        LEAX    4,X           ; salta magic "TH3" + version (0x02)
+        LEAX    4,X           ; salta magic "TH3" + version (0x03)
 
         ; orderCount (2 byte BE)
         LDD     ,X
@@ -50,15 +45,22 @@ START:
         LDA     ,X+
         STA     <I
 
+        ; samplesPerRow (2 byte BE)
+        LDD     ,X+
+        STD     <samplesPerRow
+        STD     <rowCounter
+
         ; ----------------------------------------
         ; Calcola puntatori alle sezioni fisse
         ; ----------------------------------------
-        ; orderPtr = SONGDATA + 12
-        LDD     #SONGDATA+12
+        ; orderPtr = SONGDATA + 14
+        LDD     #SONGDATA+14
         STD     <orderPtr
         STD     <orderStart
 
+        ; ----------------------------------------
         ; orderEnd = orderPtr + orderCount*4
+        ; ----------------------------------------
         LDD     <orderCount
         LSLB
         ROLA
@@ -71,7 +73,9 @@ START:
         LDD     <orderEnd
         STD     <dirPtr
 
+        ; ----------------------------------------
         ; patternDataBase = dirPtr + (patCount0+patCount1+patCount2)*3
+        ; ----------------------------------------
         LDA     <patCount0
         ADDA    <patCount1
         ADDA    <patCount2     ; A = somma pattern count
@@ -129,7 +133,7 @@ START:
         STD     <volPtr
 
         ; ----------------------------------------------------------------
-        ; 4. Popola waveTableAddrs (array di puntatori alle wavetable)
+        ; 4. Popola waveTableAddrs
         ; ----------------------------------------------------------------
         LDX     <wavePtr
         LDB     <I
@@ -153,10 +157,7 @@ loopWaves:
         LDX     <orderPtr
         JSR     LoadOrderFromX
 
-        ; samplesPerRow (es. 600 campioni per riga a 120 BPM)
-        LDD     #600
-        STD     <samplesPerRow
-        STD     <rowCounter
+        ; samplesPerRow e rowCounter già impostati dalla lettura header
 
         ; Azzera fasi
         CLR     <phase0
@@ -217,7 +218,6 @@ MainLoop:
         LDA     A,X
         ADDA    <sum
 
-
         ; --- Invia al DAC ---
         STA     DAC_DATA
 
@@ -233,18 +233,6 @@ MainLoop:
 
 ; ---------------------------------------------------------------------------
 ; relocChannel – Riloca una sottodirectory di pattern
-;
-; Input:
-;   B = numero di entry
-;   Y = puntatore alla directory corrente
-;
-; Directory entry:
-;   +0: dataOffset, 2 byte big-endian
-;   +2: physicalLength, 1 byte
-;
-; Output:
-;   Y avanzato alla directory successiva
-;   totalPatSize incrementato
 ; ---------------------------------------------------------------------------
 relocChannel:
         STB     <patRemaining
@@ -277,7 +265,6 @@ relocLoop:
 
 ; ---------------------------------------------------------------------------
 ; LoadOrderFromX – Carica un ordine da X e imposta i puntatori pattern
-; Input:  X = puntatore all'entry dell'ordine (4 byte)
 ; ---------------------------------------------------------------------------
 LoadOrderFromX:
         ; Azzera i contatori repeat per il nuovo ordine
@@ -366,23 +353,12 @@ noWrap:
 
 ; ---------------------------------------------------------------------------
 ; NextRow – Legge la riga corrente da ciascun pattern con supporto repeat
-; 
-; Ogni riga del pattern è composta da 4 byte:
-;   byte 0: noteIdx
-;   byte 1: instIdx
-;   byte 2: volIdx
-;   byte 3: cmd (repeat count)
-;
-; Se cmd > 0, la riga viene ripetuta cmd+1 volte.
-; Il contatore repeatCnt viene decrementato a ogni chiamata.
-; Quando raggiunge 0, si passa alla riga successiva.
 ; ---------------------------------------------------------------------------
 NextRow:
         ; ---- Canale 0 ----
         LDA     <repeatCnt0
         BNE     skipRead0
 
-        ; Legge un nuovo record compresso
         LDX     <patternPtr0
 
         LDA     ,X+
@@ -397,7 +373,6 @@ NextRow:
         LDB     ,X+
         STB     <repeatCnt0
 
-        ; X punta al record successivo
         STX     <patternPtr0
 
         ; Lookup wavetable
@@ -435,7 +410,6 @@ doneCh0:
         LDA     <repeatCnt1
         BNE     skipRead1
 
-        ; Legge un nuovo record compresso
         LDX     <patternPtr1
 
         LDA     ,X+
@@ -450,7 +424,6 @@ doneCh0:
         LDB     ,X+
         STB     <repeatCnt1
 
-        ; X punta al record successivo
         STX     <patternPtr1
 
         ; Lookup wavetable
@@ -488,7 +461,6 @@ doneCh1:
         LDA     <repeatCnt2
         BNE     skipRead2
 
-        ; Legge un nuovo record compresso
         LDX     <patternPtr2
 
         LDA     ,X+
@@ -503,7 +475,6 @@ doneCh1:
         LDB     ,X+
         STB     <repeatCnt2
 
-        ; X punta al record successivo
         STX     <patternPtr2
 
         ; Lookup wavetable
@@ -637,6 +608,6 @@ waveTableAddrs:  RMB 32         ; I word (max 16 wavetable)
 ; ---------------------------------------------------------------------------
         ORG     $3500
 SONGDATA:
-        INCLUDEBIN "trequarti1shirt.bin"
+        INCLUDEBIN "c30.4.bin"
 
         END     START
