@@ -45,16 +45,26 @@ START:
         LDA     ,X+
         STA     <I
 
-        ; samplesPerRow (2 byte BE)
-        LDD     ,X+
-        STD     <samplesPerRow
-        STD     <rowCounter
+        ; tempoEventCount (2 byte BE)
+        LDD     ,X
+        STD     <tempoEventCount
+        LEAX    2,X
 
         ; ----------------------------------------
         ; Calcola puntatori alle sezioni fisse
         ; ----------------------------------------
-        ; orderPtr = SONGDATA + 14
+        ; tempoPtr = SONGDATA + 14
         LDD     #SONGDATA+14
+        STD     <tempoPtr
+
+        ; orderPtr = tempoPtr + tempoEventCount * 4
+        LDD     <tempoEventCount
+        LSLB
+        ROLA
+        LSLB
+        ROLA                    ; D = tempoEventCount * 4
+
+        ADDD    <tempoPtr
         STD     <orderPtr
         STD     <orderStart
 
@@ -78,14 +88,11 @@ START:
         ; ----------------------------------------
         LDA     <patCount0
         ADDA    <patCount1
-        ADDA    <patCount2     ; A = somma pattern count
-        CLRB
-        TFR     A,B            ; B = somma
-        LSLB                   ; B = somma*2
-        ADDB    <patCount0
-        ADDB    <patCount1
-        ADDB    <patCount2     ; B = somma*3
-        CLRA
+        ADDA    <patCount2
+
+        LDB     #3
+        MUL                     ; D = somma * 3
+
         ADDD    <dirPtr
         STD     <patternDataBase
 
@@ -157,6 +164,8 @@ loopWaves:
         LDX     <orderPtr
         JSR     LoadOrderFromX
 
+        JSR     InitTempo
+
         ; samplesPerRow e rowCounter già impostati dalla lettura header
 
         ; Azzera fasi
@@ -227,8 +236,9 @@ MainLoop:
         BNE     MainLoop
 
         ; --- Fine riga: ricarica contatore e passa alla prossima riga ---
-        LDU     <samplesPerRow
+
         JSR     NextRow
+        LDU     <samplesPerRow
         JMP     MainLoop
 
 ; ---------------------------------------------------------------------------
@@ -349,6 +359,123 @@ LoadOrderFromX:
         LDD     <orderStart
         STD     <orderPtr
 noWrap:
+        RTS
+
+; ---------------------------------------------------------------------------
+; InitTempo
+;
+; tempoPtr punta al primo evento:
+;
+;   word absoluteRow
+;   word samplesPerRow
+; ---------------------------------------------------------------------------
+InitTempo:
+        ; currentRow = 0
+        CLR     <currentRow
+        CLR     <currentRow+1
+
+        ; Controllo difensivo
+        LDD     <tempoEventCount
+        BEQ     tempoTableInvalid
+
+        STD     <tempoEventsLeft
+
+        ; X = primo evento
+        LDX     <tempoPtr
+
+        ; Legge absoluteRow del primo evento
+        LDD     ,X
+        STD     <nextTempoRow
+        LEAX    2,X
+
+        ; Legge samplesPerRow iniziale
+        LDD     ,X
+        STD     <samplesPerRow
+        STD     <rowCounter
+        LEAX    2,X
+
+        ; Il primo evento è stato consumato
+        LDD     <tempoEventsLeft
+        SUBD    #1
+        STD     <tempoEventsLeft
+
+        ; Salva il puntatore al prossimo evento
+        STX     <tempoPtr
+
+        ; Se non ci sono altri eventi, usa una sentinella
+        BNE     initTempoDone
+
+        LDD     #$FFFF
+        STD     <nextTempoRow
+
+initTempoDone:
+        RTS
+
+
+tempoTableInvalid:
+        ; Il formato richiede almeno un evento.
+        ; Valore di sicurezza per evitare U=0.
+        LDD     #1
+        STD     <samplesPerRow
+        STD     <rowCounter
+
+        CLR     <tempoEventsLeft
+
+        LDD     #$FFFF
+        STD     <nextTempoRow
+        RTS
+
+; ---------------------------------------------------------------------------
+; CheckTempo
+;
+; currentRow contiene il numero assoluto della riga appena caricata.
+; tempoPtr punta al prossimo evento non ancora applicato.
+; ---------------------------------------------------------------------------
+CheckTempo:
+        ; Nessun evento successivo
+        LDD     <tempoEventsLeft
+        BEQ     checkTempoDone
+
+        ; La riga corrente coincide con il prossimo evento?
+        LDD     <currentRow
+        CMPD    <nextTempoRow
+        BNE     checkTempoDone
+
+        ; X = prossimo evento
+        LDX     <tempoPtr
+
+        ; Salta absoluteRow
+        LEAX    2,X
+
+        ; Carica samplesPerRow
+        LDD     ,X
+        STD     <samplesPerRow
+
+        ; Salta samplesPerRow
+        LEAX    2,X
+        STX     <tempoPtr
+
+        ; Consuma l’evento
+        LDD     <tempoEventsLeft
+        SUBD    #1
+        STD     <tempoEventsLeft
+
+        ; Era l’ultimo evento?
+        BEQ     tempoFinished
+
+        ; Carica la riga del prossimo evento
+        LDX     <tempoPtr
+        LDD     ,X
+        STD     <nextTempoRow
+        STX     <tempoPtr
+
+        RTS
+
+tempoFinished:
+        LDD     #$FFFF
+        STD     <nextTempoRow
+
+checkTempoDone:
         RTS
 
 ; ---------------------------------------------------------------------------
@@ -507,6 +634,12 @@ skipRead2:
         DEC     <repeatCnt2
 
 doneCh2:
+ ; Incrementa la riga assoluta
+        LDD     <currentRow
+        ADDD    #1
+        STD     <currentRow
+
+        JSR     CheckTempo
 
         ; ---- Decrementa rowRemain e, se zero, carica nuovo ordine ----
         DEC     <rowRemain
@@ -572,6 +705,13 @@ orderCount:      RMB 2
 rowRemain:       RMB 1
 samplesPerRow:   RMB 2
 rowCounter:      RMB 2
+
+tempoPtr:         RMB 2
+tempoEventCount:  RMB 2
+tempoEventsLeft:  RMB 2
+currentRow:       RMB 2
+nextTempoRow:     RMB 2
+
 N:               RMB 1
 V:               RMB 1
 I:               RMB 1
@@ -608,6 +748,6 @@ waveTableAddrs:  RMB 32         ; I word (max 16 wavetable)
 ; ---------------------------------------------------------------------------
         ORG     $3500
 SONGDATA:
-        INCLUDEBIN "c30.4.bin"
+        INCLUDEBIN "c30.5.bin"
 
         END     START
