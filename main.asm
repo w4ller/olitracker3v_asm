@@ -3,58 +3,79 @@
 ; ---------------------------------------------------------------------------
 ; Costanti hardware
 ; ---------------------------------------------------------------------------
-DAC_CTRL   EQU   $A7CF      ; controllo DAC (bit 2 = enable)
-DAC_DATA   EQU   $A7CD      ; dati DAC (6 bit)
+DAC_CTRL        EQU     $A7CF
+DAC_DATA        EQU     $A7CD
+
+HEADER_SIZE     EQU     14
+ROW_SIZE        EQU     4
+
 
 ; ---------------------------------------------------------------------------
-; Punto di ingresso
+; START
 ; ---------------------------------------------------------------------------
 START:
-        ; Imposta DP = $40 per accesso veloce
-        ORCC     #$50
+        ORCC    #$50
+
         LDA     #$40
         TFR     A,DP
 
-        ; Inizializza DAC
         JSR     InitDAC
 
-        ; ----------------------------------------------------------------
-        ; 1. Parsing header (14 byte versione 3)
-        ; ----------------------------------------------------------------
-        LDX     #SONGDATA
-        LEAX    4,X           ; salta magic "TH3" + version (0x03)
 
-        ; orderCount (2 byte BE)
+; ---------------------------------------------------------------------------
+; 1. Parsing header
+;
+; Header:
+;   0..3   TH3 + versione
+;   4..5   orderCount
+;   6      patCount0
+;   7      patCount1
+;   8      patCount2
+;   9      N
+;   10     V
+;   11     I
+;   12..13 tempoEventCount
+; ---------------------------------------------------------------------------
+        LDX     #SONGDATA
+        LEAX    4,X
+
+        ; orderCount
         LDD     ,X
         STD     <orderCount
         LEAX    2,X
 
-        ; patternCount per canale
+        ; pattern count canali
         LDA     ,X+
         STA     <patCount0
+
         LDA     ,X+
         STA     <patCount1
+
         LDA     ,X+
         STA     <patCount2
 
         ; N, V, I
         LDA     ,X+
         STA     <N
+
         LDA     ,X+
         STA     <V
+
         LDA     ,X+
         STA     <I
 
-        ; tempoEventCount (2 byte BE)
+        ; numero eventi tempo
         LDD     ,X
         STD     <tempoEventCount
         LEAX    2,X
 
-        ; ----------------------------------------
-        ; Calcola puntatori alle sezioni fisse
-        ; ----------------------------------------
-        ; tempoPtr = SONGDATA + 14
-        LDD     #SONGDATA+14
+
+; ---------------------------------------------------------------------------
+; 2. Calcolo puntatori
+; ---------------------------------------------------------------------------
+
+        ; tempoPtr = SONGDATA + HEADER_SIZE
+        LDD     #SONGDATA+HEADER_SIZE
         STD     <tempoPtr
 
         ; orderPtr = tempoPtr + tempoEventCount * 4
@@ -62,60 +83,64 @@ START:
         LSLB
         ROLA
         LSLB
-        ROLA                    ; D = tempoEventCount * 4
+        ROLA
 
         ADDD    <tempoPtr
         STD     <orderPtr
         STD     <orderStart
 
-        ; ----------------------------------------
-        ; orderEnd = orderPtr + orderCount*4
-        ; ----------------------------------------
+        ; orderEnd = orderPtr + orderCount * 4
         LDD     <orderCount
         LSLB
         ROLA
         LSLB
-        ROLA            ; D = orderCount * 4
+        ROLA
+
         ADDD    <orderPtr
         STD     <orderEnd
 
-        ; dirPtr = orderPtr + orderCount*4
+        ; dirPtr = orderEnd
         LDD     <orderEnd
         STD     <dirPtr
 
-        ; ----------------------------------------
-        ; patternDataBase = dirPtr + (patCount0+patCount1+patCount2)*3
-        ; ----------------------------------------
+        ; patternDataBase =
+        ; dirPtr + (patCount0 + patCount1 + patCount2) * 3
         LDA     <patCount0
         ADDA    <patCount1
         ADDA    <patCount2
 
         LDB     #3
-        MUL                     ; D = somma * 3
+        MUL
 
         ADDD    <dirPtr
         STD     <patternDataBase
 
-        ; ----------------------------------------------------------------
-        ; 2. Rilocazione directory pattern e calcolo dimensione totale
-        ; ----------------------------------------------------------------
-        LDY     <dirPtr       ; Y punta all'inizio della directory
+
+; ---------------------------------------------------------------------------
+; 3. Rilocazione directory e calcolo dimensione pattern
+; ---------------------------------------------------------------------------
+        LDY     <dirPtr
+
         LDD     #0
         STD     <totalPatSize
 
         ; Canale 0
         LDB     <patCount0
         JSR     relocChannel
+
         ; Canale 1
         LDB     <patCount1
         JSR     relocChannel
+
         ; Canale 2
         LDB     <patCount2
         JSR     relocChannel
 
-        ; ----------------------------------------------------------------
-        ; 3. Calcolo puntatori a wavetable, frequenze, volumi
-        ; ----------------------------------------------------------------
+
+; ---------------------------------------------------------------------------
+; 4. Calcolo puntatori wavetable/frequency/volume
+; ---------------------------------------------------------------------------
+
         ; wavePtr = patternDataBase + totalPatSize
         LDD     <patternDataBase
         ADDD    <totalPatSize
@@ -124,66 +149,88 @@ START:
         ; freqPtr = wavePtr + I * 256
         LDD     <wavePtr
         PSHS    D
+
         LDB     <I
         CLRA
         EXG     A,B
+
         ADDD    ,S++
         STD     <freqPtr
 
         ; volPtr = freqPtr + N * 2
         LDD     <freqPtr
         PSHS    D
+
         LDB     <N
         LSLB
         CLRA
+
         ADDD    ,S++
         STD     <volPtr
 
-        ; ----------------------------------------------------------------
-        ; 4. Popola waveTableAddrs
-        ; ----------------------------------------------------------------
+
+; ---------------------------------------------------------------------------
+; 5. Popola tabella indirizzi wavetable
+; ---------------------------------------------------------------------------
         LDX     <wavePtr
         LDB     <I
         LDY     #waveTableAddrs
+
+        TSTB
+        BEQ     wavesDone
+
 loopWaves:
-        STX     ,Y++          ; salva indirizzo word
+        STX     ,Y++
         LEAX    256,X
         DECB
         BNE     loopWaves
 
-        ; ----------------------------------------------------------------
-        ; 5. Inizializza contatori repeat a zero
-        ; ----------------------------------------------------------------
+wavesDone:
+
+
+; ---------------------------------------------------------------------------
+; 6. Inizializza repeat e primo ordine
+; ---------------------------------------------------------------------------
         CLR     <repeatCnt0
         CLR     <repeatCnt1
         CLR     <repeatCnt2
 
-        ; ----------------------------------------------------------------
-        ; 6. Inizializza ordine corrente e carica primo ordine
-        ; ----------------------------------------------------------------
         LDX     <orderPtr
         JSR     LoadOrderFromX
 
+
+; ---------------------------------------------------------------------------
+; 7. Inizializza tempo
+; ---------------------------------------------------------------------------
         JSR     InitTempo
 
-        ; samplesPerRow e rowCounter già impostati dalla lettura header
 
-        ; Azzera fasi
+; ---------------------------------------------------------------------------
+; 8. Azzera fasi
+; ---------------------------------------------------------------------------
         CLR     <phase0
         CLR     <phase0+1
+
         CLR     <phase1
         CLR     <phase1+1
+
         CLR     <phase2
         CLR     <phase2+1
 
-        ; Legge la prima riga
+
+; ---------------------------------------------------------------------------
+; 9. Carica la prima riga
+; ---------------------------------------------------------------------------
         JSR     NextRow
 
-        ; ----------------------------------------------------------------
-        ; 7. Loop principale di campionamento
-        ; ----------------------------------------------------------------
         LDU     <samplesPerRow
+
+
+; ---------------------------------------------------------------------------
+; 10. MainLoop
+; ---------------------------------------------------------------------------
 MainLoop:
+
         ; ---- Canale 0 ----
         LDD     <phase0
         ADDD    <freq0
@@ -197,6 +244,7 @@ MainLoop:
         LDX     <volBase0
         LDA     A,X
         STA     <sum
+
 
         ; ---- Canale 1 ----
         LDD     <phase1
@@ -213,6 +261,7 @@ MainLoop:
         ADDA    <sum
         STA     <sum
 
+
         ; ---- Canale 2 ----
         LDD     <phase2
         ADDD    <freq2
@@ -227,45 +276,55 @@ MainLoop:
         LDA     A,X
         ADDA    <sum
 
-        ; --- Invia al DAC ---
+
+        ; Invia al DAC
         STA     DAC_DATA
 
-        ; --- Decrementa contatore riga ---
+
+        ; Contatore campioni riga
         LEAU    -1,U
         CMPU    #0
         BNE     MainLoop
 
-        ; --- Fine riga: ricarica contatore e passa alla prossima riga ---
 
+        ; Fine riga
         JSR     NextRow
         LDU     <samplesPerRow
         JMP     MainLoop
 
+
 ; ---------------------------------------------------------------------------
-; relocChannel – Riloca una sottodirectory di pattern
+; relocChannel
+;
+; Directory entry:
+;   word dataOffset relativo a SONGDATA
+;   byte physicalLength
+;
+; Converte dataOffset in indirizzo assoluto aggiungendo SONGDATA.
 ; ---------------------------------------------------------------------------
 relocChannel:
         STB     <patRemaining
 
 relocLoop:
-        ; Legge e riloca dataOffset
+        ; dataOffset
         LDD     ,Y
         ADDD    #SONGDATA
         STD     ,Y
 
-        ; physicalLength * 4 = dimensione del pattern in byte
+        ; physicalLength * 4
         LDB     2,Y
         CLRA
+
         LSLB
         ROLA
         LSLB
-        ROLA                    ; D = physicalLength * 4
+        ROLA
 
-        ; Accumula nella dimensione totale
+        ; totalPatSize += physicalLength * 4
         ADDD    <totalPatSize
         STD     <totalPatSize
 
-        ; Passa alla prossima directory entry
+        ; directory entry successiva
         LEAY    3,Y
 
         DEC     <patRemaining
@@ -273,70 +332,84 @@ relocLoop:
 
         RTS
 
+
 ; ---------------------------------------------------------------------------
-; LoadOrderFromX – Carica un ordine da X e imposta i puntatori pattern
+; LoadOrderFromX
 ; ---------------------------------------------------------------------------
 LoadOrderFromX:
-        ; Azzera i contatori repeat per il nuovo ordine
+        ; Azzera repeat
         CLR     <repeatCnt0
         CLR     <repeatCnt1
         CLR     <repeatCnt2
 
-        ; Legge i tre pattern ID e playLength
+        ; Legge ordine
         LDA     ,X+
         STA     <patId0
+
         LDA     ,X+
         STA     <patId1
+
         LDA     ,X+
         STA     <patId2
+
         LDA     ,X+
         STA     <rowRemain
 
-        ; Calcola patternPtr0 (dirPtr + patId0*3)
+
+        ; patternPtr0 = dirPtr + patId0 * 3
         LDD     <dirPtr
         PSHS    D
-        LDB     <patId0
-        LSLB
-        ADDB    <patId0       ; B = id*3
-        CLRA
+
+        LDA     <patId0
+        LDB     #3
+        MUL
+
         ADDD    ,S++
         STD     <patternPtr0
 
-        ; Calcola patternPtr1 (dirPtr + patCount0*3 + patId1*3)
+
+        ; patternPtr1 =
+        ; dirPtr + patCount0*3 + patId1*3
         LDD     <dirPtr
         PSHS    D
-        LDB     <patCount0
-        LSLB
-        ADDB    <patCount0    ; B = patCount0*3
-        CLRA
+
+        LDA     <patCount0
+        LDB     #3
+        MUL
+
         ADDD    ,S++
-        PSHS    D             ; salva base
-        LDB     <patId1
-        LSLB
-        ADDB    <patId1
-        CLRA
+        PSHS    D
+
+        LDA     <patId1
+        LDB     #3
+        MUL
+
         ADDD    ,S++
         STD     <patternPtr1
 
-        ; Calcola patternPtr2 (dirPtr + (patCount0+patCount1)*3 + patId2*3)
+
+        ; patternPtr2 =
+        ; dirPtr + (patCount0+patCount1)*3 + patId2*3
         LDD     <dirPtr
         PSHS    D
-        LDB     <patCount0
-        ADDB    <patCount1
-        LSLB
-        ADDB    <patCount0
-        ADDB    <patCount1    ; B = (patCount0+patCount1)*3
-        CLRA
+
+        LDA     <patCount0
+        ADDA    <patCount1
+        LDB     #3
+        MUL
+
         ADDD    ,S++
-        PSHS    D             ; salva base
-        LDB     <patId2
-        LSLB
-        ADDB    <patId2
-        CLRA
+        PSHS    D
+
+        LDA     <patId2
+        LDB     #3
+        MUL
+
         ADDD    ,S++
         STD     <patternPtr2
 
-        ; Legge i dataOffset (già rilocati) e li usa come indirizzi effettivi
+
+        ; Legge gli indirizzi già rilocati
         LDX     <patternPtr0
         LDD     ,X
         STD     <patternPtr0
@@ -349,17 +422,22 @@ LoadOrderFromX:
         LDD     ,X
         STD     <patternPtr2
 
-        ; Avanza orderPtr e gestisce wrap
+
+        ; Avanza orderPtr
         LDD     <orderPtr
         ADDD    #4
         STD     <orderPtr
 
+        ; Wrap order
         CMPD    <orderEnd
-        BLO     noWrap
+        BLO     noOrderWrap
+
         LDD     <orderStart
         STD     <orderPtr
-noWrap:
+
+noOrderWrap:
         RTS
+
 
 ; ---------------------------------------------------------------------------
 ; InitTempo
@@ -370,22 +448,17 @@ noWrap:
 ;   word samplesPerRow
 ; ---------------------------------------------------------------------------
 InitTempo:
-        ; currentRow = 0
         CLR     <currentRow
         CLR     <currentRow+1
 
-        ; Controllo difensivo
         LDD     <tempoEventCount
         BEQ     tempoTableInvalid
 
         STD     <tempoEventsLeft
 
-        ; X = primo evento
         LDX     <tempoPtr
 
-        ; Legge absoluteRow del primo evento
-        LDD     ,X
-        STD     <nextTempoRow
+        ; Salta absoluteRow dell'evento iniziale
         LEAX    2,X
 
         ; Legge samplesPerRow iniziale
@@ -394,27 +467,29 @@ InitTempo:
         STD     <rowCounter
         LEAX    2,X
 
-        ; Il primo evento è stato consumato
+        ; Restano eventCount - 1 eventi
         LDD     <tempoEventsLeft
         SUBD    #1
         STD     <tempoEventsLeft
 
-        ; Salva il puntatore al prossimo evento
+        ; X punta al prossimo evento
         STX     <tempoPtr
 
-        ; Se non ci sono altri eventi, usa una sentinella
-        BNE     initTempoDone
+        BEQ     noMoreTempoEvents
 
+        ; Precarica la riga del prossimo evento
+        LDD     ,X
+        STD     <nextTempoRow
+
+        RTS
+
+noMoreTempoEvents:
         LDD     #$FFFF
         STD     <nextTempoRow
 
-initTempoDone:
         RTS
 
-
 tempoTableInvalid:
-        ; Il formato richiede almeno un evento.
-        ; Valore di sicurezza per evitare U=0.
         LDD     #1
         STD     <samplesPerRow
         STD     <rowCounter
@@ -423,25 +498,27 @@ tempoTableInvalid:
 
         LDD     #$FFFF
         STD     <nextTempoRow
+
         RTS
+
 
 ; ---------------------------------------------------------------------------
 ; CheckTempo
 ;
-; currentRow contiene il numero assoluto della riga appena caricata.
-; tempoPtr punta al prossimo evento non ancora applicato.
+; currentRow = riga che sta per essere caricata
+; tempoPtr punta al prossimo evento non applicato
 ; ---------------------------------------------------------------------------
 CheckTempo:
-        ; Nessun evento successivo
         LDD     <tempoEventsLeft
         BEQ     checkTempoDone
 
-        ; La riga corrente coincide con il prossimo evento?
         LDD     <currentRow
         CMPD    <nextTempoRow
         BNE     checkTempoDone
 
-        ; X = prossimo evento
+        ; tempoPtr punta a:
+        ; word absoluteRow
+        ; word samplesPerRow
         LDX     <tempoPtr
 
         ; Salta absoluteRow
@@ -451,23 +528,21 @@ CheckTempo:
         LDD     ,X
         STD     <samplesPerRow
 
-        ; Salta samplesPerRow
+        ; Prossimo evento
         LEAX    2,X
         STX     <tempoPtr
 
-        ; Consuma l’evento
+        ; Consuma evento
         LDD     <tempoEventsLeft
         SUBD    #1
         STD     <tempoEventsLeft
 
-        ; Era l’ultimo evento?
         BEQ     tempoFinished
 
-        ; Carica la riga del prossimo evento
+        ; Precarica absoluteRow successivo
         LDX     <tempoPtr
         LDD     ,X
         STD     <nextTempoRow
-        STX     <tempoPtr
 
         RTS
 
@@ -478,10 +553,15 @@ tempoFinished:
 checkTempoDone:
         RTS
 
+
 ; ---------------------------------------------------------------------------
-; NextRow – Legge la riga corrente da ciascun pattern con supporto repeat
+; NextRow
 ; ---------------------------------------------------------------------------
 NextRow:
+        ; Applica il tempo della riga che sta per essere caricata
+        JSR     CheckTempo
+
+
         ; ---- Canale 0 ----
         LDA     <repeatCnt0
         BNE     skipRead0
@@ -502,7 +582,7 @@ NextRow:
 
         STX     <patternPtr0
 
-        ; Lookup wavetable
+        ; Wavetable
         LDX     #waveTableAddrs
         LDB     <tempInst0
         LSLB
@@ -510,7 +590,7 @@ NextRow:
         LDX     ,X
         STX     <waveBase0
 
-        ; Lookup frequenza
+        ; Frequenza
         LDX     <freqPtr
         LDA     <tempNote0
         TFR     A,B
@@ -519,7 +599,7 @@ NextRow:
         LDD     ,X
         STD     <freq0
 
-        ; Lookup volume
+        ; Volume
         LDA     <tempVol0
         LDB     #22
         MUL
@@ -532,6 +612,7 @@ skipRead0:
         DEC     <repeatCnt0
 
 doneCh0:
+
 
         ; ---- Canale 1 ----
         LDA     <repeatCnt1
@@ -553,7 +634,7 @@ doneCh0:
 
         STX     <patternPtr1
 
-        ; Lookup wavetable
+        ; Wavetable
         LDX     #waveTableAddrs
         LDB     <tempInst1
         LSLB
@@ -561,7 +642,7 @@ doneCh0:
         LDX     ,X
         STX     <waveBase1
 
-        ; Lookup frequenza
+        ; Frequenza
         LDX     <freqPtr
         LDA     <tempNote1
         TFR     A,B
@@ -570,7 +651,7 @@ doneCh0:
         LDD     ,X
         STD     <freq1
 
-        ; Lookup volume
+        ; Volume
         LDA     <tempVol1
         LDB     #22
         MUL
@@ -583,6 +664,7 @@ skipRead1:
         DEC     <repeatCnt1
 
 doneCh1:
+
 
         ; ---- Canale 2 ----
         LDA     <repeatCnt2
@@ -604,7 +686,7 @@ doneCh1:
 
         STX     <patternPtr2
 
-        ; Lookup wavetable
+        ; Wavetable
         LDX     #waveTableAddrs
         LDB     <tempInst2
         LSLB
@@ -612,7 +694,7 @@ doneCh1:
         LDX     ,X
         STX     <waveBase2
 
-        ; Lookup frequenza
+        ; Frequenza
         LDX     <freqPtr
         LDA     <tempNote2
         TFR     A,B
@@ -621,7 +703,7 @@ doneCh1:
         LDD     ,X
         STD     <freq2
 
-        ; Lookup volume
+        ; Volume
         LDA     <tempVol2
         LDB     #22
         MUL
@@ -634,21 +716,23 @@ skipRead2:
         DEC     <repeatCnt2
 
 doneCh2:
- ; Incrementa la riga assoluta
+
+        ; Fine ordine/riga
+        DEC     <rowRemain
+        LDA     <rowRemain
+        BNE     noNewOrder
+
+        LDX     <orderPtr
+        JSR     LoadOrderFromX
+
+noNewOrder:
+        ; Prossima riga
         LDD     <currentRow
         ADDD    #1
         STD     <currentRow
 
-        JSR     CheckTempo
-
-        ; ---- Decrementa rowRemain e, se zero, carica nuovo ordine ----
-        DEC     <rowRemain
-        LDA     <rowRemain
-        BNE     noNewOrder
-        LDX     <orderPtr
-        JSR     LoadOrderFromX
-noNewOrder:
         RTS
+
 
 ; ---------------------------------------------------------------------------
 ; InitDAC
@@ -657,21 +741,27 @@ InitDAC:
         LDA     DAC_CTRL
         ANDA    #$FB
         STA     DAC_CTRL
+
         LDB     #$3F
         STB     DAC_DATA
+
         ORA     #$04
         STA     DAC_CTRL
+
         RTS
 
+
 ; ---------------------------------------------------------------------------
-; Fine del codice
+; Fine codice
 ; ---------------------------------------------------------------------------
-CODE_END   EQU   *
+CODE_END       EQU     *
+
 
         ORG     CODE_END
 
+
 ; ---------------------------------------------------------------------------
-; Variabili in Direct Page (allineate a $4000)
+; Variabili Direct Page
 ; ---------------------------------------------------------------------------
         ORG     $4000
 
@@ -698,56 +788,62 @@ freqPtr:         RMB 2
 volPtr:          RMB 2
 patternDataBase: RMB 2
 totalPatSize:    RMB 2
+
 orderPtr:        RMB 2
 orderStart:      RMB 2
 orderEnd:        RMB 2
 orderCount:      RMB 2
+
 rowRemain:       RMB 1
 samplesPerRow:   RMB 2
 rowCounter:      RMB 2
 
-tempoPtr:         RMB 2
-tempoEventCount:  RMB 2
-tempoEventsLeft:  RMB 2
-currentRow:       RMB 2
-nextTempoRow:     RMB 2
+tempoPtr:        RMB 2
+tempoEventCount: RMB 2
+tempoEventsLeft: RMB 2
+currentRow:      RMB 2
+nextTempoRow:    RMB 2
 
 N:               RMB 1
 V:               RMB 1
 I:               RMB 1
+
 patCount0:       RMB 1
 patCount1:       RMB 1
 patCount2:       RMB 1
+
 patId0:          RMB 1
 patId1:          RMB 1
 patId2:          RMB 1
+
 sum:             RMB 1
 dirPtr:          RMB 2
 patRemaining:    RMB 1
 
-; Variabili per il supporto repeat
 repeatCnt0:      RMB 1
 repeatCnt1:      RMB 1
 repeatCnt2:      RMB 1
 
-; Variabili temporanee per la lettura delle righe
 tempNote0:       RMB 1
 tempInst0:       RMB 1
 tempVol0:        RMB 1
+
 tempNote1:       RMB 1
 tempInst1:       RMB 1
 tempVol1:        RMB 1
+
 tempNote2:       RMB 1
 tempInst2:       RMB 1
 tempVol2:        RMB 1
 
-waveTableAddrs:  RMB 32         ; I word (max 16 wavetable)
+waveTableAddrs:  RMB 32
+
 
 ; ---------------------------------------------------------------------------
-; Dati della canzone (inclusi all'indirizzo $6000)
+; Dati
 ; ---------------------------------------------------------------------------
         ORG     $3500
 SONGDATA:
-        INCLUDEBIN "c30.5.bin"
+        INCLUDEBIN "barbarianintro0.5.bin"
 
         END     START
