@@ -632,6 +632,10 @@ NextRow:
         ADDD    <volPtr
         STD     <volBase0
 
+                ; Nuovo record: resetta la fase
+        CLR     <phase0
+        CLR     <phase0+1
+
         BRA     doneCh0
 
 skipRead0:
@@ -684,6 +688,10 @@ doneCh0:
         ADDD    <volPtr
         STD     <volBase1
 
+                ; Nuovo record: resetta la fase
+        CLR     <phase1
+        CLR     <phase1+1
+
         BRA     doneCh1
 
 skipRead1:
@@ -735,6 +743,10 @@ doneCh1:
         MUL
         ADDD    <volPtr
         STD     <volBase2
+
+                ; Nuovo record: resetta la fase
+        CLR     <phase2
+        CLR     <phase2+1
 
         BRA     doneCh2
 
@@ -871,6 +883,6 @@ songFinished:   RMB 1
 ; ---------------------------------------------------------------------------
         ORG     $3500
 SONGDATA:
-        INCLUDEBIN "tek1.bin"
+        INCLUDEBIN "barbarianintro0.6.bin"
 
         END     START
