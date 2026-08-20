@@ -289,9 +289,31 @@ MainLoop:
 
         ; Fine riga
         JSR     NextRow
+
+        LDA     <songFinished
+        BEQ     noSongRestart
+
+        CLR     <songFinished
+        JSR     ResetTempo
+
+noSongRestart:
         LDU     <samplesPerRow
         JMP     MainLoop
 
+
+ResetTempo:
+        ; playRow = 0
+        CLR     <currentRow
+        CLR     <currentRow+1
+
+        ; tempoPtr = primo evento della tempo table
+        LDD     #SONGDATA+14
+        STD     <tempoPtr
+
+        ; Rilegge evento 0 e prepara il successivo
+        JSR     InitTempo
+
+        RTS
 
 ; ---------------------------------------------------------------------------
 ; relocChannel
@@ -429,11 +451,15 @@ LoadOrderFromX:
         STD     <orderPtr
 
         ; Wrap order
-        CMPD    <orderEnd
+     CMPD    <orderEnd
         BLO     noOrderWrap
 
+        ; Fine song: segnala il loop
         LDD     <orderStart
         STD     <orderPtr
+
+        LDA     #1
+        STA     <songFinished
 
 noOrderWrap:
         RTS
@@ -837,6 +863,7 @@ tempInst2:       RMB 1
 tempVol2:        RMB 1
 
 waveTableAddrs:  RMB 32
+songFinished:   RMB 1
 
 
 ; ---------------------------------------------------------------------------
@@ -844,6 +871,6 @@ waveTableAddrs:  RMB 32
 ; ---------------------------------------------------------------------------
         ORG     $3500
 SONGDATA:
-        INCLUDEBIN "barbarianintro0.5.bin"
+        INCLUDEBIN "tek1.bin"
 
         END     START
