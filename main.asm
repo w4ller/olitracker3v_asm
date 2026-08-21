@@ -881,8 +881,8 @@ oliv3_songFinished:    RMB 1
 ; ---------------------------------------------------------------------------
 ; Data
 ; ---------------------------------------------------------------------------
-        ORG     $3500
+        ORG     $6000
 SONGDATA:
-        INCLUDEBIN "tek2.bin"
+        INCLUDEBIN "barbarianintro0.6.bin"
 
         END     oliv3_START
