@@ -1,7 +1,7 @@
         ORG     $3000
 
 ; ---------------------------------------------------------------------------
-; Costanti hardware
+; Hardware constants
 ; ---------------------------------------------------------------------------
 DAC_CTRL        EQU     $A7CF
 DAC_DATA        EQU     $A7CD
@@ -13,20 +13,20 @@ ROW_SIZE        EQU     4
 ; ---------------------------------------------------------------------------
 ; START
 ; ---------------------------------------------------------------------------
-START:
+oliv3_START:
         ORCC    #$50
 
         LDA     #$40
         TFR     A,DP
 
-        JSR     InitDAC
+        JSR     oliv3_InitDAC
 
 
 ; ---------------------------------------------------------------------------
 ; 1. Parsing header
 ;
 ; Header:
-;   0..3   TH3 + versione
+;   0..3   TH3 + version
 ;   4..5   orderCount
 ;   6      patCount0
 ;   7      patCount1
@@ -41,277 +41,277 @@ START:
 
         ; orderCount
         LDD     ,X
-        STD     <orderCount
+        STD     <oliv3_orderCount
         LEAX    2,X
 
-        ; pattern count canali
+        ; pattern count for each channel
         LDA     ,X+
-        STA     <patCount0
+        STA     <oliv3_patCount0
 
         LDA     ,X+
-        STA     <patCount1
+        STA     <oliv3_patCount1
 
         LDA     ,X+
-        STA     <patCount2
+        STA     <oliv3_patCount2
 
         ; N, V, I
         LDA     ,X+
-        STA     <N
+        STA     <oliv3_N
 
         LDA     ,X+
-        STA     <V
+        STA     <oliv3_V
 
         LDA     ,X+
-        STA     <I
+        STA     <oliv3_I
 
-        ; numero eventi tempo
+        ; number of tempo events
         LDD     ,X
-        STD     <tempoEventCount
+        STD     <oliv3_tempoEventCount
         LEAX    2,X
 
 
 ; ---------------------------------------------------------------------------
-; 2. Calcolo puntatori
+; 2. Calculating pointers
 ; ---------------------------------------------------------------------------
 
         ; tempoPtr = SONGDATA + HEADER_SIZE
         LDD     #SONGDATA+HEADER_SIZE
-        STD     <tempoPtr
+        STD     <oliv3_tempoPtr
 
         ; orderPtr = tempoPtr + tempoEventCount * 4
-        LDD     <tempoEventCount
+        LDD     <oliv3_tempoEventCount
         LSLB
         ROLA
         LSLB
         ROLA
 
-        ADDD    <tempoPtr
-        STD     <orderPtr
-        STD     <orderStart
+        ADDD    <oliv3_tempoPtr
+        STD     <oliv3_orderPtr
+        STD     <oliv3_orderStart
 
         ; orderEnd = orderPtr + orderCount * 4
-        LDD     <orderCount
+        LDD     <oliv3_orderCount
         LSLB
         ROLA
         LSLB
         ROLA
 
-        ADDD    <orderPtr
-        STD     <orderEnd
+        ADDD    <oliv3_orderPtr
+        STD     <oliv3_orderEnd
 
         ; dirPtr = orderEnd
-        LDD     <orderEnd
-        STD     <dirPtr
+        LDD     <oliv3_orderEnd
+        STD     <oliv3_dirPtr
 
         ; patternDataBase =
         ; dirPtr + (patCount0 + patCount1 + patCount2) * 3
-        LDA     <patCount0
-        ADDA    <patCount1
-        ADDA    <patCount2
+        LDA     <oliv3_patCount0
+        ADDA    <oliv3_patCount1
+        ADDA    <oliv3_patCount2
 
         LDB     #3
         MUL
 
-        ADDD    <dirPtr
-        STD     <patternDataBase
+        ADDD    <oliv3_dirPtr
+        STD     <oliv3_patternDataBase
 
 
 ; ---------------------------------------------------------------------------
-; 3. Rilocazione directory e calcolo dimensione pattern
+; 3. Relocating directory and calculating pattern size
 ; ---------------------------------------------------------------------------
-        LDY     <dirPtr
+        LDY     <oliv3_dirPtr
 
         LDD     #0
-        STD     <totalPatSize
+        STD     <oliv3_totalPatSize
 
-        ; Canale 0
-        LDB     <patCount0
-        JSR     relocChannel
+        ; Channel 0
+        LDB     <oliv3_patCount0
+        JSR     oliv3_relocChannel
 
-        ; Canale 1
-        LDB     <patCount1
-        JSR     relocChannel
+        ; Channel 1
+        LDB     <oliv3_patCount1
+        JSR     oliv3_relocChannel
 
-        ; Canale 2
-        LDB     <patCount2
-        JSR     relocChannel
+        ; Channel 2
+        LDB     <oliv3_patCount2
+        JSR     oliv3_relocChannel
 
 
 ; ---------------------------------------------------------------------------
-; 4. Calcolo puntatori wavetable/frequency/volume
+; 4. Calculating wavetable/frequency/volume pointers
 ; ---------------------------------------------------------------------------
 
         ; wavePtr = patternDataBase + totalPatSize
-        LDD     <patternDataBase
-        ADDD    <totalPatSize
-        STD     <wavePtr
+        LDD     <oliv3_patternDataBase
+        ADDD    <oliv3_totalPatSize
+        STD     <oliv3_wavePtr
 
         ; freqPtr = wavePtr + I * 256
-        LDD     <wavePtr
+        LDD     <oliv3_wavePtr
         PSHS    D
 
-        LDB     <I
+        LDB     <oliv3_I
         CLRA
         EXG     A,B
 
         ADDD    ,S++
-        STD     <freqPtr
+        STD     <oliv3_freqPtr
 
         ; volPtr = freqPtr + N * 2
-        LDD     <freqPtr
+        LDD     <oliv3_freqPtr
         PSHS    D
 
-        LDB     <N
+        LDB     <oliv3_N
         LSLB
         CLRA
 
         ADDD    ,S++
-        STD     <volPtr
+        STD     <oliv3_volPtr
 
 
 ; ---------------------------------------------------------------------------
-; 5. Popola tabella indirizzi wavetable
+; 5. Populate wavetable address table
 ; ---------------------------------------------------------------------------
-        LDX     <wavePtr
-        LDB     <I
-        LDY     #waveTableAddrs
+        LDX     <oliv3_wavePtr
+        LDB     <oliv3_I
+        LDY     #oliv3_waveTableAddrs
 
         TSTB
-        BEQ     wavesDone
+        BEQ     oliv3_wavesDone
 
-loopWaves:
+oliv3_loopWaves:
         STX     ,Y++
         LEAX    256,X
         DECB
-        BNE     loopWaves
+        BNE     oliv3_loopWaves
 
-wavesDone:
-
-
-; ---------------------------------------------------------------------------
-; 6. Inizializza repeat e primo ordine
-; ---------------------------------------------------------------------------
-        CLR     <repeatCnt0
-        CLR     <repeatCnt1
-        CLR     <repeatCnt2
-
-        LDX     <orderPtr
-        JSR     LoadOrderFromX
+oliv3_wavesDone:
 
 
 ; ---------------------------------------------------------------------------
-; 7. Inizializza tempo
+; 6. Initialize repeat counters and first order
 ; ---------------------------------------------------------------------------
-        JSR     InitTempo
+        CLR     <oliv3_repeatCnt0
+        CLR     <oliv3_repeatCnt1
+        CLR     <oliv3_repeatCnt2
 
-
-; ---------------------------------------------------------------------------
-; 8. Azzera fasi
-; ---------------------------------------------------------------------------
-        CLR     <phase0
-        CLR     <phase0+1
-
-        CLR     <phase1
-        CLR     <phase1+1
-
-        CLR     <phase2
-        CLR     <phase2+1
+        LDX     <oliv3_orderPtr
+        JSR     oliv3_LoadOrderFromX
 
 
 ; ---------------------------------------------------------------------------
-; 9. Carica la prima riga
+; 7. Initialize tempo
 ; ---------------------------------------------------------------------------
-        JSR     NextRow
+        JSR     oliv3_InitTempo
 
-        LDU     <samplesPerRow
+
+; ---------------------------------------------------------------------------
+; 8. Reset phases
+; ---------------------------------------------------------------------------
+        CLR     <oliv3_phase0
+        CLR     <oliv3_phase0+1
+
+        CLR     <oliv3_phase1
+        CLR     <oliv3_phase1+1
+
+        CLR     <oliv3_phase2
+        CLR     <oliv3_phase2+1
+
+
+; ---------------------------------------------------------------------------
+; 9. Load first row
+; ---------------------------------------------------------------------------
+        JSR     oliv3_NextRow
+
+        LDU     <oliv3_samplesPerRow
 
 
 ; ---------------------------------------------------------------------------
 ; 10. MainLoop
 ; ---------------------------------------------------------------------------
-MainLoop:
+oliv3_MainLoop:
 
-        ; ---- Canale 0 ----
-        LDD     <phase0
-        ADDD    <freq0
-        STD     <phase0
+        ; ---- Channel 0 ----
+        LDD     <oliv3_phase0
+        ADDD    <oliv3_freq0
+        STD     <oliv3_phase0
 
-        LDX     <waveBase0
-        LDB     <phase0
+        LDX     <oliv3_waveBase0
+        LDB     <oliv3_phase0
         ABX
         LDA     ,X
 
-        LDX     <volBase0
+        LDX     <oliv3_volBase0
         LDA     A,X
-        STA     <sum
+        STA     <oliv3_sum
 
 
-        ; ---- Canale 1 ----
-        LDD     <phase1
-        ADDD    <freq1
-        STD     <phase1
+        ; ---- Channel 1 ----
+        LDD     <oliv3_phase1
+        ADDD    <oliv3_freq1
+        STD     <oliv3_phase1
 
-        LDX     <waveBase1
-        LDB     <phase1
+        LDX     <oliv3_waveBase1
+        LDB     <oliv3_phase1
         ABX
         LDA     ,X
 
-        LDX     <volBase1
+        LDX     <oliv3_volBase1
         LDA     A,X
-        ADDA    <sum
-        STA     <sum
+        ADDA    <oliv3_sum
+        STA     <oliv3_sum
 
 
-        ; ---- Canale 2 ----
-        LDD     <phase2
-        ADDD    <freq2
-        STD     <phase2
+        ; ---- Channel 2 ----
+        LDD     <oliv3_phase2
+        ADDD    <oliv3_freq2
+        STD     <oliv3_phase2
 
-        LDX     <waveBase2
-        LDB     <phase2
+        LDX     <oliv3_waveBase2
+        LDB     <oliv3_phase2
         ABX
         LDA     ,X
 
-        LDX     <volBase2
+        LDX     <oliv3_volBase2
         LDA     A,X
-        ADDA    <sum
+        ADDA    <oliv3_sum
 
 
-        ; Invia al DAC
+        ; Send to DAC
         STA     DAC_DATA
 
 
-        ; Contatore campioni riga
+        ; Row sample counter
         LEAU    -1,U
         CMPU    #0
-        BNE     MainLoop
+        BNE     oliv3_MainLoop
 
 
-        ; Fine riga
-        JSR     NextRow
+        ; End of row
+        JSR     oliv3_NextRow
 
-        LDA     <songFinished
-        BEQ     noSongRestart
+        LDA     <oliv3_songFinished
+        BEQ     oliv3_noSongRestart
 
-        CLR     <songFinished
-        JSR     ResetTempo
+        CLR     <oliv3_songFinished
+        JSR     oliv3_ResetTempo
 
-noSongRestart:
-        LDU     <samplesPerRow
-        JMP     MainLoop
+oliv3_noSongRestart:
+        LDU     <oliv3_samplesPerRow
+        JMP     oliv3_MainLoop
 
 
-ResetTempo:
+oliv3_ResetTempo:
         ; playRow = 0
-        CLR     <currentRow
-        CLR     <currentRow+1
+        CLR     <oliv3_currentRow
+        CLR     <oliv3_currentRow+1
 
-        ; tempoPtr = primo evento della tempo table
+        ; tempoPtr = first event of tempo table
         LDD     #SONGDATA+14
-        STD     <tempoPtr
+        STD     <oliv3_tempoPtr
 
-        ; Rilegge evento 0 e prepara il successivo
-        JSR     InitTempo
+        ; Reload event 0 and prepare the next one
+        JSR     oliv3_InitTempo
 
         RTS
 
@@ -319,15 +319,15 @@ ResetTempo:
 ; relocChannel
 ;
 ; Directory entry:
-;   word dataOffset relativo a SONGDATA
+;   word dataOffset relative to SONGDATA
 ;   byte physicalLength
 ;
-; Converte dataOffset in indirizzo assoluto aggiungendo SONGDATA.
+; Converts dataOffset to absolute address by adding SONGDATA.
 ; ---------------------------------------------------------------------------
-relocChannel:
-        STB     <patRemaining
+oliv3_relocChannel:
+        STB     <oliv3_patRemaining
 
-relocLoop:
+oliv3_relocLoop:
         ; dataOffset
         LDD     ,Y
         ADDD    #SONGDATA
@@ -343,14 +343,14 @@ relocLoop:
         ROLA
 
         ; totalPatSize += physicalLength * 4
-        ADDD    <totalPatSize
-        STD     <totalPatSize
+        ADDD    <oliv3_totalPatSize
+        STD     <oliv3_totalPatSize
 
-        ; directory entry successiva
+        ; next directory entry
         LEAY    3,Y
 
-        DEC     <patRemaining
-        BNE     relocLoop
+        DEC     <oliv3_patRemaining
+        BNE     oliv3_relocLoop
 
         RTS
 
@@ -358,172 +358,172 @@ relocLoop:
 ; ---------------------------------------------------------------------------
 ; LoadOrderFromX
 ; ---------------------------------------------------------------------------
-LoadOrderFromX:
-        ; Azzera repeat
-        CLR     <repeatCnt0
-        CLR     <repeatCnt1
-        CLR     <repeatCnt2
+oliv3_LoadOrderFromX:
+        ; Reset repeat counters
+        CLR     <oliv3_repeatCnt0
+        CLR     <oliv3_repeatCnt1
+        CLR     <oliv3_repeatCnt2
 
-        ; Legge ordine
+        ; Read order
         LDA     ,X+
-        STA     <patId0
-
-        LDA     ,X+
-        STA     <patId1
+        STA     <oliv3_patId0
 
         LDA     ,X+
-        STA     <patId2
+        STA     <oliv3_patId1
 
         LDA     ,X+
-        STA     <rowRemain
+        STA     <oliv3_patId2
+
+        LDA     ,X+
+        STA     <oliv3_rowRemain
 
 
         ; patternPtr0 = dirPtr + patId0 * 3
-        LDD     <dirPtr
+        LDD     <oliv3_dirPtr
         PSHS    D
 
-        LDA     <patId0
+        LDA     <oliv3_patId0
         LDB     #3
         MUL
 
         ADDD    ,S++
-        STD     <patternPtr0
+        STD     <oliv3_patternPtr0
 
 
         ; patternPtr1 =
         ; dirPtr + patCount0*3 + patId1*3
-        LDD     <dirPtr
+        LDD     <oliv3_dirPtr
         PSHS    D
 
-        LDA     <patCount0
+        LDA     <oliv3_patCount0
         LDB     #3
         MUL
 
         ADDD    ,S++
         PSHS    D
 
-        LDA     <patId1
+        LDA     <oliv3_patId1
         LDB     #3
         MUL
 
         ADDD    ,S++
-        STD     <patternPtr1
+        STD     <oliv3_patternPtr1
 
 
         ; patternPtr2 =
         ; dirPtr + (patCount0+patCount1)*3 + patId2*3
-        LDD     <dirPtr
+        LDD     <oliv3_dirPtr
         PSHS    D
 
-        LDA     <patCount0
-        ADDA    <patCount1
+        LDA     <oliv3_patCount0
+        ADDA    <oliv3_patCount1
         LDB     #3
         MUL
 
         ADDD    ,S++
         PSHS    D
 
-        LDA     <patId2
+        LDA     <oliv3_patId2
         LDB     #3
         MUL
 
         ADDD    ,S++
-        STD     <patternPtr2
+        STD     <oliv3_patternPtr2
 
 
-        ; Legge gli indirizzi già rilocati
-        LDX     <patternPtr0
+        ; Read already relocated addresses
+        LDX     <oliv3_patternPtr0
         LDD     ,X
-        STD     <patternPtr0
+        STD     <oliv3_patternPtr0
 
-        LDX     <patternPtr1
+        LDX     <oliv3_patternPtr1
         LDD     ,X
-        STD     <patternPtr1
+        STD     <oliv3_patternPtr1
 
-        LDX     <patternPtr2
+        LDX     <oliv3_patternPtr2
         LDD     ,X
-        STD     <patternPtr2
+        STD     <oliv3_patternPtr2
 
 
-        ; Avanza orderPtr
-        LDD     <orderPtr
+        ; Advance orderPtr
+        LDD     <oliv3_orderPtr
         ADDD    #4
-        STD     <orderPtr
+        STD     <oliv3_orderPtr
 
         ; Wrap order
-     CMPD    <orderEnd
-        BLO     noOrderWrap
+        CMPD    <oliv3_orderEnd
+        BLO     oliv3_noOrderWrap
 
-        ; Fine song: segnala il loop
-        LDD     <orderStart
-        STD     <orderPtr
+        ; End of song: signal loop
+        LDD     <oliv3_orderStart
+        STD     <oliv3_orderPtr
 
         LDA     #1
-        STA     <songFinished
+        STA     <oliv3_songFinished
 
-noOrderWrap:
+oliv3_noOrderWrap:
         RTS
 
 
 ; ---------------------------------------------------------------------------
 ; InitTempo
 ;
-; tempoPtr punta al primo evento:
+; tempoPtr points to the first event:
 ;
 ;   word absoluteRow
 ;   word samplesPerRow
 ; ---------------------------------------------------------------------------
-InitTempo:
-        CLR     <currentRow
-        CLR     <currentRow+1
+oliv3_InitTempo:
+        CLR     <oliv3_currentRow
+        CLR     <oliv3_currentRow+1
 
-        LDD     <tempoEventCount
-        BEQ     tempoTableInvalid
+        LDD     <oliv3_tempoEventCount
+        BEQ     oliv3_tempoTableInvalid
 
-        STD     <tempoEventsLeft
+        STD     <oliv3_tempoEventsLeft
 
-        LDX     <tempoPtr
+        LDX     <oliv3_tempoPtr
 
-        ; Salta absoluteRow dell'evento iniziale
+        ; Skip absoluteRow of initial event
         LEAX    2,X
 
-        ; Legge samplesPerRow iniziale
+        ; Read initial samplesPerRow
         LDD     ,X
-        STD     <samplesPerRow
-        STD     <rowCounter
+        STD     <oliv3_samplesPerRow
+        STD     <oliv3_rowCounter
         LEAX    2,X
 
-        ; Restano eventCount - 1 eventi
-        LDD     <tempoEventsLeft
+        ; Remaining eventCount - 1 events
+        LDD     <oliv3_tempoEventsLeft
         SUBD    #1
-        STD     <tempoEventsLeft
+        STD     <oliv3_tempoEventsLeft
 
-        ; X punta al prossimo evento
-        STX     <tempoPtr
+        ; X points to next event
+        STX     <oliv3_tempoPtr
 
-        BEQ     noMoreTempoEvents
+        BEQ     oliv3_noMoreTempoEvents
 
-        ; Precarica la riga del prossimo evento
+        ; Preload the row of the next event
         LDD     ,X
-        STD     <nextTempoRow
+        STD     <oliv3_nextTempoRow
 
         RTS
 
-noMoreTempoEvents:
+oliv3_noMoreTempoEvents:
         LDD     #$FFFF
-        STD     <nextTempoRow
+        STD     <oliv3_nextTempoRow
 
         RTS
 
-tempoTableInvalid:
+oliv3_tempoTableInvalid:
         LDD     #1
-        STD     <samplesPerRow
-        STD     <rowCounter
+        STD     <oliv3_samplesPerRow
+        STD     <oliv3_rowCounter
 
-        CLR     <tempoEventsLeft
+        CLR     <oliv3_tempoEventsLeft
 
         LDD     #$FFFF
-        STD     <nextTempoRow
+        STD     <oliv3_nextTempoRow
 
         RTS
 
@@ -531,243 +531,243 @@ tempoTableInvalid:
 ; ---------------------------------------------------------------------------
 ; CheckTempo
 ;
-; currentRow = riga che sta per essere caricata
-; tempoPtr punta al prossimo evento non applicato
+; currentRow = row about to be loaded
+; tempoPtr points to the next unapplied event
 ; ---------------------------------------------------------------------------
-CheckTempo:
-        LDD     <tempoEventsLeft
-        BEQ     checkTempoDone
+oliv3_CheckTempo:
+        LDD     <oliv3_tempoEventsLeft
+        BEQ     oliv3_checkTempoDone
 
-        LDD     <currentRow
-        CMPD    <nextTempoRow
-        BNE     checkTempoDone
+        LDD     <oliv3_currentRow
+        CMPD    <oliv3_nextTempoRow
+        BNE     oliv3_checkTempoDone
 
-        ; tempoPtr punta a:
+        ; tempoPtr points to:
         ; word absoluteRow
         ; word samplesPerRow
-        LDX     <tempoPtr
+        LDX     <oliv3_tempoPtr
 
-        ; Salta absoluteRow
+        ; Skip absoluteRow
         LEAX    2,X
 
-        ; Carica samplesPerRow
+        ; Load samplesPerRow
         LDD     ,X
-        STD     <samplesPerRow
+        STD     <oliv3_samplesPerRow
 
-        ; Prossimo evento
+        ; Next event
         LEAX    2,X
-        STX     <tempoPtr
+        STX     <oliv3_tempoPtr
 
-        ; Consuma evento
-        LDD     <tempoEventsLeft
+        ; Consume event
+        LDD     <oliv3_tempoEventsLeft
         SUBD    #1
-        STD     <tempoEventsLeft
+        STD     <oliv3_tempoEventsLeft
 
-        BEQ     tempoFinished
+        BEQ     oliv3_tempoFinished
 
-        ; Precarica absoluteRow successivo
-        LDX     <tempoPtr
+        ; Preload next absoluteRow
+        LDX     <oliv3_tempoPtr
         LDD     ,X
-        STD     <nextTempoRow
+        STD     <oliv3_nextTempoRow
 
         RTS
 
-tempoFinished:
+oliv3_tempoFinished:
         LDD     #$FFFF
-        STD     <nextTempoRow
+        STD     <oliv3_nextTempoRow
 
-checkTempoDone:
+oliv3_checkTempoDone:
         RTS
 
 
 ; ---------------------------------------------------------------------------
 ; NextRow
 ; ---------------------------------------------------------------------------
-NextRow:
-        ; Applica il tempo della riga che sta per essere caricata
-        JSR     CheckTempo
+oliv3_NextRow:
+        ; Apply tempo for the row about to be loaded
+        JSR     oliv3_CheckTempo
 
 
-        ; ---- Canale 0 ----
-        LDA     <repeatCnt0
-        BNE     skipRead0
+        ; ---- Channel 0 ----
+        LDA     <oliv3_repeatCnt0
+        BNE     oliv3_skipRead0
 
-        LDX     <patternPtr0
-
-        LDA     ,X+
-        STA     <tempNote0
-
-        LDB     ,X+
-        STB     <tempInst0
+        LDX     <oliv3_patternPtr0
 
         LDA     ,X+
-        STA     <tempVol0
+        STA     <oliv3_tempNote0
 
         LDB     ,X+
-        STB     <repeatCnt0
+        STB     <oliv3_tempInst0
 
-        STX     <patternPtr0
+        LDA     ,X+
+        STA     <oliv3_tempVol0
+
+        LDB     ,X+
+        STB     <oliv3_repeatCnt0
+
+        STX     <oliv3_patternPtr0
 
         ; Wavetable
-        LDX     #waveTableAddrs
-        LDB     <tempInst0
+        LDX     #oliv3_waveTableAddrs
+        LDB     <oliv3_tempInst0
         LSLB
         ABX
         LDX     ,X
-        STX     <waveBase0
+        STX     <oliv3_waveBase0
 
-        ; Frequenza
-        LDX     <freqPtr
-        LDA     <tempNote0
+        ; Frequency
+        LDX     <oliv3_freqPtr
+        LDA     <oliv3_tempNote0
         TFR     A,B
         LSLB
         ABX
         LDD     ,X
-        STD     <freq0
+        STD     <oliv3_freq0
 
         ; Volume
-        LDA     <tempVol0
+        LDA     <oliv3_tempVol0
         LDB     #22
         MUL
-        ADDD    <volPtr
-        STD     <volBase0
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase0
 
-                ; Nuovo record: resetta la fase
-        CLR     <phase0
-        CLR     <phase0+1
+                ; New record: reset phase
+        CLR     <oliv3_phase0
+        CLR     <oliv3_phase0+1
 
-        BRA     doneCh0
+        BRA     oliv3_doneCh0
 
-skipRead0:
-        DEC     <repeatCnt0
+oliv3_skipRead0:
+        DEC     <oliv3_repeatCnt0
 
-doneCh0:
+oliv3_doneCh0:
 
 
-        ; ---- Canale 1 ----
-        LDA     <repeatCnt1
-        BNE     skipRead1
+        ; ---- Channel 1 ----
+        LDA     <oliv3_repeatCnt1
+        BNE     oliv3_skipRead1
 
-        LDX     <patternPtr1
-
-        LDA     ,X+
-        STA     <tempNote1
-
-        LDB     ,X+
-        STB     <tempInst1
+        LDX     <oliv3_patternPtr1
 
         LDA     ,X+
-        STA     <tempVol1
+        STA     <oliv3_tempNote1
 
         LDB     ,X+
-        STB     <repeatCnt1
+        STB     <oliv3_tempInst1
 
-        STX     <patternPtr1
+        LDA     ,X+
+        STA     <oliv3_tempVol1
+
+        LDB     ,X+
+        STB     <oliv3_repeatCnt1
+
+        STX     <oliv3_patternPtr1
 
         ; Wavetable
-        LDX     #waveTableAddrs
-        LDB     <tempInst1
+        LDX     #oliv3_waveTableAddrs
+        LDB     <oliv3_tempInst1
         LSLB
         ABX
         LDX     ,X
-        STX     <waveBase1
+        STX     <oliv3_waveBase1
 
-        ; Frequenza
-        LDX     <freqPtr
-        LDA     <tempNote1
+        ; Frequency
+        LDX     <oliv3_freqPtr
+        LDA     <oliv3_tempNote1
         TFR     A,B
         LSLB
         ABX
         LDD     ,X
-        STD     <freq1
+        STD     <oliv3_freq1
 
         ; Volume
-        LDA     <tempVol1
+        LDA     <oliv3_tempVol1
         LDB     #22
         MUL
-        ADDD    <volPtr
-        STD     <volBase1
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase1
 
-                ; Nuovo record: resetta la fase
-        CLR     <phase1
-        CLR     <phase1+1
+                ; New record: reset phase
+        CLR     <oliv3_phase1
+        CLR     <oliv3_phase1+1
 
-        BRA     doneCh1
+        BRA     oliv3_doneCh1
 
-skipRead1:
-        DEC     <repeatCnt1
+oliv3_skipRead1:
+        DEC     <oliv3_repeatCnt1
 
-doneCh1:
+oliv3_doneCh1:
 
 
-        ; ---- Canale 2 ----
-        LDA     <repeatCnt2
-        BNE     skipRead2
+        ; ---- Channel 2 ----
+        LDA     <oliv3_repeatCnt2
+        BNE     oliv3_skipRead2
 
-        LDX     <patternPtr2
-
-        LDA     ,X+
-        STA     <tempNote2
-
-        LDB     ,X+
-        STB     <tempInst2
+        LDX     <oliv3_patternPtr2
 
         LDA     ,X+
-        STA     <tempVol2
+        STA     <oliv3_tempNote2
 
         LDB     ,X+
-        STB     <repeatCnt2
+        STB     <oliv3_tempInst2
 
-        STX     <patternPtr2
+        LDA     ,X+
+        STA     <oliv3_tempVol2
+
+        LDB     ,X+
+        STB     <oliv3_repeatCnt2
+
+        STX     <oliv3_patternPtr2
 
         ; Wavetable
-        LDX     #waveTableAddrs
-        LDB     <tempInst2
+        LDX     #oliv3_waveTableAddrs
+        LDB     <oliv3_tempInst2
         LSLB
         ABX
         LDX     ,X
-        STX     <waveBase2
+        STX     <oliv3_waveBase2
 
-        ; Frequenza
-        LDX     <freqPtr
-        LDA     <tempNote2
+        ; Frequency
+        LDX     <oliv3_freqPtr
+        LDA     <oliv3_tempNote2
         TFR     A,B
         LSLB
         ABX
         LDD     ,X
-        STD     <freq2
+        STD     <oliv3_freq2
 
         ; Volume
-        LDA     <tempVol2
+        LDA     <oliv3_tempVol2
         LDB     #22
         MUL
-        ADDD    <volPtr
-        STD     <volBase2
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase2
 
-                ; Nuovo record: resetta la fase
-        CLR     <phase2
-        CLR     <phase2+1
+                ; New record: reset phase
+        CLR     <oliv3_phase2
+        CLR     <oliv3_phase2+1
 
-        BRA     doneCh2
+        BRA     oliv3_doneCh2
 
-skipRead2:
-        DEC     <repeatCnt2
+oliv3_skipRead2:
+        DEC     <oliv3_repeatCnt2
 
-doneCh2:
+oliv3_doneCh2:
 
-        ; Fine ordine/riga
-        DEC     <rowRemain
-        LDA     <rowRemain
-        BNE     noNewOrder
+        ; End of order/row
+        DEC     <oliv3_rowRemain
+        LDA     <oliv3_rowRemain
+        BNE     oliv3_noNewOrder
 
-        LDX     <orderPtr
-        JSR     LoadOrderFromX
+        LDX     <oliv3_orderPtr
+        JSR     oliv3_LoadOrderFromX
 
-noNewOrder:
-        ; Prossima riga
-        LDD     <currentRow
+oliv3_noNewOrder:
+        ; Next row
+        LDD     <oliv3_currentRow
         ADDD    #1
-        STD     <currentRow
+        STD     <oliv3_currentRow
 
         RTS
 
@@ -775,7 +775,7 @@ noNewOrder:
 ; ---------------------------------------------------------------------------
 ; InitDAC
 ; ---------------------------------------------------------------------------
-InitDAC:
+oliv3_InitDAC:
         LDA     DAC_CTRL
         ANDA    #$FB
         STA     DAC_CTRL
@@ -790,7 +790,7 @@ InitDAC:
 
 
 ; ---------------------------------------------------------------------------
-; Fine codice
+; End of code
 ; ---------------------------------------------------------------------------
 CODE_END       EQU     *
 
@@ -799,90 +799,90 @@ CODE_END       EQU     *
 
 
 ; ---------------------------------------------------------------------------
-; Variabili Direct Page
+; Direct Page variables
 ; ---------------------------------------------------------------------------
         ORG     $4000
 
-phase0:          RMB 2
-freq0:           RMB 2
-waveBase0:       RMB 2
-volBase0:        RMB 2
-patternPtr0:     RMB 2
+oliv3_phase0:          RMB 2
+oliv3_freq0:           RMB 2
+oliv3_waveBase0:       RMB 2
+oliv3_volBase0:        RMB 2
+oliv3_patternPtr0:     RMB 2
 
-phase1:          RMB 2
-freq1:           RMB 2
-waveBase1:       RMB 2
-volBase1:        RMB 2
-patternPtr1:     RMB 2
+oliv3_phase1:          RMB 2
+oliv3_freq1:           RMB 2
+oliv3_waveBase1:       RMB 2
+oliv3_volBase1:        RMB 2
+oliv3_patternPtr1:     RMB 2
 
-phase2:          RMB 2
-freq2:           RMB 2
-waveBase2:       RMB 2
-volBase2:        RMB 2
-patternPtr2:     RMB 2
+oliv3_phase2:          RMB 2
+oliv3_freq2:           RMB 2
+oliv3_waveBase2:       RMB 2
+oliv3_volBase2:        RMB 2
+oliv3_patternPtr2:     RMB 2
 
-wavePtr:         RMB 2
-freqPtr:         RMB 2
-volPtr:          RMB 2
-patternDataBase: RMB 2
-totalPatSize:    RMB 2
+oliv3_wavePtr:         RMB 2
+oliv3_freqPtr:         RMB 2
+oliv3_volPtr:          RMB 2
+oliv3_patternDataBase: RMB 2
+oliv3_totalPatSize:    RMB 2
 
-orderPtr:        RMB 2
-orderStart:      RMB 2
-orderEnd:        RMB 2
-orderCount:      RMB 2
+oliv3_orderPtr:        RMB 2
+oliv3_orderStart:      RMB 2
+oliv3_orderEnd:        RMB 2
+oliv3_orderCount:      RMB 2
 
-rowRemain:       RMB 1
-samplesPerRow:   RMB 2
-rowCounter:      RMB 2
+oliv3_rowRemain:       RMB 1
+oliv3_samplesPerRow:   RMB 2
+oliv3_rowCounter:      RMB 2
 
-tempoPtr:        RMB 2
-tempoEventCount: RMB 2
-tempoEventsLeft: RMB 2
-currentRow:      RMB 2
-nextTempoRow:    RMB 2
+oliv3_tempoPtr:        RMB 2
+oliv3_tempoEventCount: RMB 2
+oliv3_tempoEventsLeft: RMB 2
+oliv3_currentRow:      RMB 2
+oliv3_nextTempoRow:    RMB 2
 
-N:               RMB 1
-V:               RMB 1
-I:               RMB 1
+oliv3_N:               RMB 1
+oliv3_V:               RMB 1
+oliv3_I:               RMB 1
 
-patCount0:       RMB 1
-patCount1:       RMB 1
-patCount2:       RMB 1
+oliv3_patCount0:       RMB 1
+oliv3_patCount1:       RMB 1
+oliv3_patCount2:       RMB 1
 
-patId0:          RMB 1
-patId1:          RMB 1
-patId2:          RMB 1
+oliv3_patId0:          RMB 1
+oliv3_patId1:          RMB 1
+oliv3_patId2:          RMB 1
 
-sum:             RMB 1
-dirPtr:          RMB 2
-patRemaining:    RMB 1
+oliv3_sum:             RMB 1
+oliv3_dirPtr:          RMB 2
+oliv3_patRemaining:    RMB 1
 
-repeatCnt0:      RMB 1
-repeatCnt1:      RMB 1
-repeatCnt2:      RMB 1
+oliv3_repeatCnt0:      RMB 1
+oliv3_repeatCnt1:      RMB 1
+oliv3_repeatCnt2:      RMB 1
 
-tempNote0:       RMB 1
-tempInst0:       RMB 1
-tempVol0:        RMB 1
+oliv3_tempNote0:       RMB 1
+oliv3_tempInst0:       RMB 1
+oliv3_tempVol0:        RMB 1
 
-tempNote1:       RMB 1
-tempInst1:       RMB 1
-tempVol1:        RMB 1
+oliv3_tempNote1:       RMB 1
+oliv3_tempInst1:       RMB 1
+oliv3_tempVol1:        RMB 1
 
-tempNote2:       RMB 1
-tempInst2:       RMB 1
-tempVol2:        RMB 1
+oliv3_tempNote2:       RMB 1
+oliv3_tempInst2:       RMB 1
+oliv3_tempVol2:        RMB 1
 
-waveTableAddrs:  RMB 32
-songFinished:   RMB 1
+oliv3_waveTableAddrs:  RMB 32
+oliv3_songFinished:    RMB 1
 
 
 ; ---------------------------------------------------------------------------
-; Dati
+; Data
 ; ---------------------------------------------------------------------------
         ORG     $3500
 SONGDATA:
-        INCLUDEBIN "barbarianintro0.6.bin"
+        INCLUDEBIN "tek2.bin"
 
-        END     START
+        END     oliv3_START
