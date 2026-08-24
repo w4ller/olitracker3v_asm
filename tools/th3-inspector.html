@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TH3 Inspector — Thomson MO6/PC128 song binary tool</title>
+<style>
+  :root { --bg:#14171c; --panel:#1c2129; --border:#2c3440; --fg:#cfd8e3; --dim:#7d8a99; --acc:#4fa3ff; --ok:#4caf50; --warn:#ff9800; --err:#f44336; }
+  * { box-sizing:border-box; }
+  body { background:var(--bg); color:var(--fg); font:14px/1.45 -apple-system,Segoe UI,Roboto,sans-serif; margin:0; padding:16px; }
+  h1 { font-size:20px; margin:0 0 12px; }
+  h2 { font-size:15px; margin:0; }
+  code, .mono, textarea, input[type=text], select { font-family:ui-monospace,Menlo,Consolas,monospace; }
+  #drop { border:2px dashed var(--border); border-radius:8px; padding:28px; text-align:center; color:var(--dim); margin-bottom:12px; }
+  #drop.over { border-color:var(--acc); color:var(--acc); }
+  .bar { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:10px; display:flex; flex-wrap:wrap; gap:14px; align-items:center; }
+  .bar label { color:var(--dim); font-size:12px; display:flex; flex-direction:column; gap:2px; }
+  .bar input[type=text] { width:80px; background:var(--bg); border:1px solid var(--border); color:var(--fg); border-radius:4px; padding:3px 6px; }
+  button { background:var(--acc); color:#06121f; border:0; border-radius:5px; padding:5px 12px; font-weight:600; cursor:pointer; }
+  button.sec { background:#33404f; color:var(--fg); }
+  button:disabled { opacity:.4; cursor:default; }
+  details { background:var(--panel); border:1px solid var(--border); border-radius:8px; margin-bottom:8px; }
+  summary { padding:9px 12px; cursor:pointer; font-weight:600; user-select:none; }
+  summary .meta { color:var(--dim); font-weight:400; font-size:12px; margin-left:8px; }
+  .body { padding:0 12px 12px; }
+  table { border-collapse:collapse; font-size:12px; }
+  th, td { border:1px solid var(--border); padding:3px 8px; text-align:left; }
+  th { color:var(--dim); font-weight:600; }
+  td.num { text-align:right; }
+  textarea { width:100%; min-height:140px; background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:8px; font-size:12px; }
+  canvas { background:var(--bg); border:1px solid var(--border); border-radius:4px; display:block; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:12px; }
+  .card { background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:10px; }
+  .trg { color:#8bc34a; font-weight:700; } .off { color:var(--err); } .cont { color:var(--dim); }
+  tr.cur td { background:#2a3a52; }
+  .small { font-size:11px; color:var(--dim); }
+  #playstatus { font-family:ui-monospace,monospace; color:var(--acc); }
+</style>
+</head>
+<body>
+<h1>TH3 Inspector <span class="small">Thomson MO6 / PC128 song binaries (v0x03 + v0x04)</span></h1>
+
+<div id="drop">Drop a <code>.bin</code> file here or <input type="file" id="file"></div>
+
+<div class="bar" id="settings" style="display:none">
+  <label>v0x03 loop rate (Hz)<input type="text" id="rate3" value="7874"></label>
+  <label>v0x04 loop rate (Hz)<input type="text" id="rate4" value="7300"></label>
+  <label>Song loops<select id="loops"><option value = "1">1</option><option value = "999" selected>forever</option></select></label>
+  <label>&nbsp;<button id="play">▶ Render &amp; play song</button></label>
+  <label>&nbsp;<button id="stop" class="sec">■ Stop</button></label>
+  <label>&nbsp;<button id="wav" class="sec">⬇ WAV</button></label>
+  <label>&nbsp;<button id="dl" class="sec">⬇ Download .bin</button></label>
+  <span id="playstatus"></span>
+</div>
+
+<div id="summary"></div>
+<div id="validation"></div>
+<div id="views"></div>
+
+<script>
+'use strict';
+/* ============================================================
+ * TH3 Inspector
+ * Parser registry is versioned: add a new entry to FORMATS to
+ * support future binary revisions.
+ * ============================================================ */
+
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+function noteName(abs) {
+  if (abs === 96) return 'OFF';
+  if (abs < 0 || abs > 95) return '?' + abs;
+  return NOTE_NAMES[abs % 12] + '-' + ( Math.floor(abs / 12)); // index 0 = raw 60 = C-4
+}
+const u16 = (d, o) => (d[o] << 8) | d[o + 1];
+const hx = (v, w) => v.toString(16).toUpperCase().padStart(w, '0');
+
+/* ---------------- Format registry ---------------- */
+const FORMATS = {
+  0x03: {
+    label: 'TH3 v0x03 — 3 × wavetable',
+    headerSize: 14, hasPCM: false, defaultRate: 7874,
+    parse(d, fileSize) {
+      const m = baseHeader(d, 3);
+      m.S = 0;
+      let off = 14;
+      off = parseTempoOrders(d, m, off);
+      off = parsePatterns(d, m, off);
+      m.sections.push(sec('wavetables', 'Wavetables (I × 256)', off, m.I * 256));
+      m.wavetables = [];
+      for (let i = 0; i < m.I; i++) { m.wavetables.push(d.slice(off, off + 256)); off += 256; }
+      m.sections.push(sec('freq', 'Frequency table (N × 2)', off, m.N * 2));
+      m.freqTable = [];
+      for (let i = 0; i < m.N; i++) { m.freqTable.push(u16(d, off)); off += 2; }
+      m.pcmFreqTable = null;
+      off = parseVolumes(d, m, off);
+      m.sampleDir = []; m.sampleData = new Uint8Array(0);
+      m.endOffset = off;
+      return m;
+    }
+  },
+  0x04: {
+    label: 'TH3 v0x04 — 2 × wavetable + 1 × PCM sample',
+    headerSize: 15, hasPCM: true, defaultRate: 7300,
+    parse(d, fileSize) {
+      const m = baseHeader(d, 4);
+      m.S = d[12];
+      m.tempoEventCount = u16(d, 13);
+      let off = 15;
+      off = parseTempoOrders(d, m, off);
+      off = parsePatterns(d, m, off);
+      m.sections.push(sec('wavetables', 'Wavetables (I × 256)', off, m.I * 256));
+      m.wavetables = [];
+      for (let i = 0; i < m.I; i++) { m.wavetables.push(d.slice(off, off + 256)); off += 256; }
+      m.sections.push(sec('freq', 'Frequency table ch0/1 (N × 2)', off, m.N * 2));
+      m.freqTable = [];
+      for (let i = 0; i < m.N; i++) { m.freqTable.push(u16(d, off)); off += 2; }
+      m.sections.push(sec('pcmfreq', 'PCM frequency table ch2 (N × 4)', off, m.N * 4));
+      m.pcmFreqTable = [];
+      for (let i = 0; i < m.N; i++) { m.pcmFreqTable.push({ lo: u16(d, off), hi: u16(d, off + 2) }); off += 4; }
+      off = parseVolumes(d, m, off);
+      m.sections.push(sec('sampledir', 'Sample directory (S × 4)', off, m.S * 4));
+      m.sampleDir = [];
+      for (let i = 0; i < m.S; i++) { m.sampleDir.push({ offset: u16(d, off), length: u16(d, off + 2) }); off += 4; }
+      m.sections.push(sec('sampledata', 'Sample data', off, fileSize - off));
+      m.sampleData = d.slice(off);
+      off = fileSize;
+      m.endOffset = off;
+      return m;
+    }
+  }
+};
+
+function sec(id, name, off, size) { return { id, name, off, size }; }
+
+function baseHeader(d, ver) {
+  const m = {
+    version: ver,
+    orderCount: u16(d, 4),
+    patCounts: [d[6], d[7], d[8]],
+    N: d[9], V: d[10], I: d[11],
+    sections: [sec('header', 'Header', 0, FORMATS[ver].headerSize)],
+    patterns: [[], [], []]
+  };
+  if (ver === 3) m.tempoEventCount = u16(d, 12);
+  return m;
+}
+
+function parseTempoOrders(d, m, off) {
+  m.sections.push(sec('tempo', 'Tempo table', off, m.tempoEventCount * 4));
+  m.tempoTable = [];
+  for (let i = 0; i < m.tempoEventCount; i++) { m.tempoTable.push({ row: u16(d, off), samplesPerRow: u16(d, off + 2) }); off += 4; }
+  m.sections.push(sec('orders', 'Order table', off, m.orderCount * 4));
+  m.orders = [];
+  for (let i = 0; i < m.orderCount; i++) { m.orders.push({ pat: [d[off], d[off + 1], d[off + 2]], playLength: d[off + 3] }); off += 4; }
+  const totalPat = m.patCounts[0] + m.patCounts[1] + m.patCounts[2];
+  m.sections.push(sec('patdir', 'Pattern directory', off, totalPat * 3));
+  m.patternDir = [];
+  for (let ch = 0; ch < 3; ch++)
+    for (let i = 0; i < m.patCounts[ch]; i++) {
+      m.patternDir.push({ ch, idx: i, offset: u16(d, off), length: d[off + 2] });
+      off += 3;
+    }
+  return off;
+}
+
+function parsePatterns(d, m, off) {
+  const start = off;
+  for (let ch = 0; ch < 3; ch++) {
+    for (let i = 0; i < m.patCounts[ch]; i++) {
+      const dir = m.patternDir.find(e => e.ch === ch && e.idx === i);
+      const recs = [];
+      for (let r = 0; r < dir.length; r++) {
+        recs.push({ b0: d[off], b1: d[off + 1], b2: d[off + 2], b3: d[off + 3] });
+        off += 4;
+      }
+      m.patterns[ch].push({ records: recs, physicalLength: dir.length });
+    }
+  }
+  m.sections.push(sec('patdata', 'Pattern data', start, off - start));
+  return off;
+}
+
+function parseVolumes(d, m, off) {
+  m.sections.push(sec('vol', 'Volume tables (V × 22)', off, m.V * 22));
+  m.volumeTables = [];
+  for (let i = 0; i < m.V; i++) { m.volumeTables.push(Array.from(d.slice(off, off + 22))); off += 22; }
+  return off;
+}
+
+/* ---------------- Note inference ---------------- */
+function inferNotesFreq(freqs) { // ch0/1 table: ref note 36 = 0x0569
+  return freqs.map(v => {
+    if (v === 0) return 96;
+    let best = 0, bd = 1e18;
+    for (let n = 0; n < 96; n++) {
+      const f = Math.round(0x0569 * Math.pow(2, (n - 36) / 12));
+      const dd = Math.abs(f - v); if (dd < bd) { bd = dd; best = n; }
+    }
+    return best;
+  });
+}
+function inferNotesPCM(entries, fLoop) { // ch2 table: ref note 45 = 440 Hz
+  return entries.map(e => {
+    const inc = e.lo + e.hi * 65536;
+    if (inc === 0) return 96;
+    let best = 0, bd = 1e18;
+    for (let n = 0; n < 96; n++) {
+      const f = Math.round(440 * Math.pow(2, (n - 45) / 12) / fLoop * 65536);
+      const dd = Math.abs(f - inc); if (dd < bd) { bd = dd; best = n; }
+    }
+    return best;
+  });
+}
+
+/* ---------------- Validation ---------------- */
+function validate(m, fileSize) {
+  const out = [];
+  const chk = (ok, msg, warn) => out.push({ ok, warn: !!warn, msg });
+  chk(m.endOffset === fileSize, `File size ${fileSize} vs parsed end ${m.endOffset}`);
+  const pdSec = m.sections.find(s => s.id === 'patdata');
+  for (const e of m.patternDir) {
+    const rel = e.offset - pdSec.off;
+    chk(rel >= 0 && rel + e.length * 4 <= pdSec.size,
+      `Pattern dir ch${e.ch}#${e.idx}: offset $${hx(e.offset,4)} len ${e.length}`);
+  }
+  m.patterns.forEach((chs, ch) => chs.forEach((p, i) => {
+    const rows = p.records.reduce((a, r) => a + r.b3 + 1, 0);
+    chk(rows === p.physicalLength, `Pattern ch${ch}#${i}: run lengths sum ${rows} vs physicalLength ${p.physicalLength}`);
+    p.records.forEach((r, ri) => {
+      if (m.version === 4 && ch === 2) {
+        chk(r.b0 < m.N || r.b0 === 0x60 || r.b0 === 0xFF, `ch2#${i} rec${ri}: note byte $${hx(r.b0,2)} out of range`);
+        if (r.b0 !== 0xFF && r.b0 !== 0x60) chk(r.b1 < m.S, `ch2#${i} rec${ri}: sample id ${r.b1} >= S (${m.S})`);
+      } else {
+        chk(r.b0 < m.N, `ch${ch}#${i} rec${ri}: note idx ${r.b0} >= N (${m.N})`);
+        chk(r.b1 < m.I, `ch${ch}#${i} rec${ri}: instrument ${r.b1} >= I (${m.I})`);
+      }
+      chk(r.b2 < m.V, `ch${ch}#${i} rec${ri}: volume ${r.b2} >= V (${m.V})`);
+    });
+  }));
+  m.sampleDir.forEach((s, i) => chk(s.offset + s.length <= m.sampleData.length,
+    `Sample #${i}: offset ${s.offset} + len ${s.length} vs sample data ${m.sampleData.length}`));
+  if (m.inferredNotes) {
+    const asc = m.inferredNotes.every((v, i, a) => i === 0 || v >= a[i - 1]);
+    chk(asc, 'Inferred used-notes ascending (freq table inversion)', true);
+  }
+  if (m.inferredNotes && m.inferredNotesPCM) {
+    const same = m.inferredNotes.every((v, i) => v === m.inferredNotesPCM[i]);
+    chk(same, 'Freq table and PCM freq table agree on used notes', true);
+  }
+  return out;
+}
+
+/* ---------------- 6809 player reference implementation ---------------- */
+function makePlayer(m) {
+  const v4 = m.version === 4;
+  const ch = [0, 1, 2].map(() => ({ phase: 0, freq: 0, wave: 0, vol: 0, patPtr: 0, rep: 0,
+    phaseLo: 0, phaseHi: 0, incLo: 0, incHi: 0, sBase: 0, sLen: 0 }));
+  const P = { curPat: [0, 0, 0], orderPtr: 0, rowRemain: 0, curRow: 0,
+    tempoIdx: 0, tempoLeft: 0, nextTempoRow: 0xFFFF, spr: 1, rowCnt: 1, loops: 0, fin: false };
+  const vol = (vi, b) => (m.volumeTables[vi] || [])[Math.min(b, 21)] || 0;
+
+  function loadOrder() {
+    ch.forEach(c => { c.rep = 0; c.patPtr = 0; });
+    const o = m.orders[P.orderPtr];
+    P.curPat = o.pat.slice();
+    P.rowRemain = o.playLength;
+    P.orderPtr++;
+    if (P.orderPtr >= m.orders.length) { P.orderPtr = 0; P.fin = true; }
+  }
+  function initTempo() {
+    P.curRow = 0;
+    P.tempoLeft = m.tempoTable.length;
+    if (P.tempoLeft === 0) { P.spr = 1; P.nextTempoRow = 0xFFFF; return; }
+    P.spr = m.tempoTable[0].samplesPerRow;
+    P.tempoIdx = 1; P.tempoLeft--;
+    P.nextTempoRow = P.tempoLeft ? m.tempoTable[1].row : 0xFFFF;
+  }
+  function checkTempo() {
+    if (P.tempoLeft === 0 || P.curRow !== P.nextTempoRow) return;
+    P.spr = m.tempoTable[P.tempoIdx].samplesPerRow;
+    P.tempoIdx++; P.tempoLeft--;
+    P.nextTempoRow = P.tempoLeft ? m.tempoTable[P.tempoIdx].row : 0xFFFF;
+  }
+  function nextRow() {
+    checkTempo();
+    for (let c = 0; c < 3; c++) {
+      const st = ch[c];
+      if (st.rep !== 0) { st.rep--; continue; }
+      const pat = (m.patterns[c] || [])[P.curPat[c]];
+      const r = (pat && pat.records[st.patPtr++]) || { b0: 96, b1: 0, b2: 0, b3: 0 };
+      st.rep = r.b3;
+      if (v4 && c === 2) {
+        st.vol = r.b2;
+        if (r.b0 === 0xFF) { /* continue */ }
+        else if (r.b0 === 0x60) { st.sLen = 0; }
+        else {
+          const e = m.pcmFreqTable[r.b0] || { lo: 0, hi: 0 };
+          st.incLo = e.lo; st.incHi = e.hi;
+          const sd = m.sampleDir[r.b1];
+          if (sd) { st.sBase = sd.offset; st.sLen = sd.length; } else st.sLen = 0;
+          st.phaseLo = 0; st.phaseHi = 0;
+        }
+      } else {
+        st.freq = m.freqTable[r.b0] || 0;
+        st.wave = r.b1; st.vol = r.b2;
+        st.phase = 0;
+      }
+    }
+    if (--P.rowRemain === 0) loadOrder();
+    P.curRow = (P.curRow + 1) & 0xFFFF;
+  }
+  function step() {
+    let sum = 0;
+    for (let c = 0; c < (v4 ? 2 : 3); c++) {
+      const st = ch[c];
+      st.phase = (st.phase + st.freq) & 0xFFFF;
+      const wt = m.wavetables[st.wave];
+      if (wt) sum += vol(st.vol, wt[st.phase >> 8]);
+    }
+    if (v4) {
+      const st = ch[2];
+      const lo = st.phaseLo + st.incLo;
+      st.phaseHi = (st.phaseHi + st.incHi + (lo > 0xFFFF ? 1 : 0)) & 0xFFFF;
+      st.phaseLo = lo & 0xFFFF;
+      if (st.phaseHi < st.sLen) sum += vol(st.vol, m.sampleData[st.sBase + st.phaseHi] || 0);
+    }
+    if (--P.rowCnt === 0) {
+      nextRow();
+      if (P.fin) { P.fin = false; P.loops++; initTempo(); }
+      P.rowCnt = P.spr;
+    }
+    return sum > 63 ? 63 : sum;
+  }
+  if (m.orders.length) { loadOrder(); initTempo(); nextRow(); P.rowCnt = P.spr; }
+  return { step, P };
+}
+
+function renderSong(m, rate, maxLoops) {
+  const p = makePlayer(m);
+  const cap = rate * 60 * 30;
+  let buf = new Float32Array(1 << 21), n = 0;
+  const rowLog = [{ sample: 0, row: 0, order: 0 }];
+  let lastRow = -1;
+  while (p.P.loops < maxLoops && n < cap && m.orders.length) {
+    if (n >= buf.length) { const nb = new Float32Array(buf.length * 2); nb.set(buf); buf = nb; }
+    buf[n] = p.step();
+    if (p.P.curRow !== lastRow) { lastRow = p.P.curRow; rowLog.push({ sample: n, row: p.P.curRow, order: p.P.orderPtr }); }
+    n++;
+  }
+  const data = buf.slice(0, n);
+  for (let i = 0; i < n; i++) data[i] = (data[i] - 31.5) / 31.5; // DAC 0..63 → bipolar
+  return { data, rowLog };
+}
+
+/* ---------------- Audio helpers ---------------- */
+let audioCtx = null, curSource = null, playInfo = null, lastRender = null;
+function ctx() { return audioCtx || (audioCtx = new (window.AudioContext || window.webkitAudioContext)()); }
+function resampleF32(src, srIn, srOut) {
+  if (srIn === srOut) return src;
+  const n = Math.round(src.length * srOut / srIn);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = i * (src.length - 1) / Math.max(1, n - 1), xi = Math.floor(x), f = x - xi;
+    out[i] = src[xi] * (1 - f) + (src[Math.min(xi + 1, src.length - 1)] || 0) * f;
+  }
+  return out;
+}
+function playBuffer(data, rate) {
+  stopAudio();
+  const c = ctx();
+  const out = resampleF32(data, rate, c.sampleRate);
+  const b = c.createBuffer(1, out.length, c.sampleRate);
+  b.copyToChannel(out, 0);
+  const s = c.createBufferSource(); s.buffer = b; s.connect(c.destination); s.start();
+  curSource = s;
+  return { dur: b.duration, start: c.currentTime };
+}
+function stopAudio() { if (curSource) { try { curSource.stop(); } catch (e) {} curSource = null; } playInfo = null; }
+
+/* ---------------- Hex dump / parse ---------------- */
+function hexDump(bytes, base) {
+  const lines = [];
+  for (let i = 0; i < bytes.length; i += 16) {
+    const row = Array.from(bytes.subarray(i, Math.min(i + 16, bytes.length))).map(b => hx(b, 2)).join(' ');
+    lines.push(row);  // rimosso l'offset a inizio riga
+  }
+  return lines.join('\n');
+}
+function parseHex(text, expect) {
+  const clean = text.replace(/^[0-9a-fA-F]+:/gm, ' ').replace(/[^0-9a-fA-F]/g, '');
+  if (clean.length % 2) throw new Error('Odd number of hex digits');
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
+  if (expect != null && out.length !== expect) throw new Error(`Got ${out.length} bytes, expected ${expect}`);
+  return out;
+}
+
+/* ---------------- UI ---------------- */
+let masterBuf = null, masterName = 'song.bin', model = null, inferred = null, inferredPCM = null;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+function currentRate() {
+  const v = model && model.version === 4 ? $('rate4').value : $('rate3').value;
+  return Math.max(1000, parseInt(v, 10) || 0);
+}
+
+function loadFile(buf, name) {
+  masterBuf = new Uint8Array(buf); masterName = name;
+  try {
+    const d = new Uint8Array(buf);
+    if (d[0] !== 0x54 || d[1] !== 0x48 || d[2] !== 0x33) throw new Error('Bad magic (expected "TH3")');
+    const fmt = FORMATS[d[3]];
+    if (!fmt) throw new Error('Unknown version 0x' + hx(d[3], 2));
+    model = fmt.parse(d, buf.byteLength);
+    model.fileSize = buf.byteLength;
+    inferred = inferNotesFreq(model.freqTable);
+    model.inferredNotes = inferred;
+    inferredPCM = model.pcmFreqTable ? inferNotesPCM(model.pcmFreqTable, currentRate()) : null;
+    model.inferredNotesPCM = inferredPCM;
+    $('settings').style.display = 'flex';
+    renderAll();
+  } catch (e) {
+    $('summary').innerHTML = `<div class="bar err">Parse error: ${esc(e.message)}</div>`;
+    $('views').innerHTML = ''; $('validation').innerHTML = '';
+  }
+}
+
+function renderAll() {
+  renderSummary(); renderValidation(); renderViews();
+}
+
+function renderSummary() {
+  const m = model, f = FORMATS[m.version];
+  $('summary').innerHTML = `<div class="bar">
+    <strong>${esc(masterName)}</strong>
+    <span>${f.label}</span>
+    <span class="small">${m.fileSize} bytes · orders ${m.orderCount} · patterns ${m.patCounts.join('/')}
+      · N=${m.N} V=${m.V} I=${m.I}${m.version === 4 ? ' S=' + m.S : ''} · tempo events ${m.tempoEventCount}</span>
+  </div>`;
+}
+
+function renderValidation() {
+  const res = validate(model, model.fileSize);
+  const bad = res.filter(r => !r.ok);
+  const rows = bad.slice(0, 60).map(r =>
+    `<div class="${r.warn ? 'warn' : 'err'}">${r.warn ? '⚠' : '✗'} ${esc(r.msg)}</div>`).join('');
+  $('validation').innerHTML = `<details ${bad.length ? 'open' : ''}><summary>Validation
+    <span class="meta">${bad.length ? bad.length + ' issue(s)' : 'all checks passed'}</span></summary>
+    <div class="body">${bad.length ? rows : '<div class="ok">✓ structure, offsets, references and tables are consistent</div>'}</div></details>`;
+}
+
+function accordion(id, title, meta, inner, open) {
+  return `<details id="acc-${id}" ${open ? 'open' : ''}><summary>${title}<span class="meta">${meta}</span></summary>
+    <div class="body">${inner}</div></details>`;
+}
+function hexEditor(s) {
+  return `<div class="small">hex view — edit bytes then Apply (length must stay ${s.size} bytes)</div>
+    <textarea id="hex-${s.id}" spellcheck="false"></textarea>
+    <div style="margin-top:6px"><button class="sec" data-apply="${s.id}">Apply hex</button>
+    <span class="small" id="hexmsg-${s.id}"></span></div>`;
+}
+
+function renderViews() {
+  const m = model, rate = currentRate(), v4 = m.version === 4;
+  let h = '';
+
+  // Header
+  const hdr = [
+    ['Magic', '"TH3" + 0x' + hx(m.version, 2)], ['Order count', m.orderCount],
+    ['Pattern counts', m.patCounts.join(' / ')], ['N (notes)', m.N], ['V (volumes)', m.V],
+    ['I (wavetables)', m.I]
+  ];
+  if (v4) hdr.push(['S (samples)', m.S]);
+  hdr.push(['Tempo events', m.tempoEventCount]);
+  h += accordion('header', 'Header', FORMATS[m.version].headerSize + ' bytes',
+    '<table>' + hdr.map(r => `<tr><th>${r[0]}</th><td>${r[1]}</td></tr>`).join('') + '</table>' +
+    hexEditor(m.sections[0]), true);
+
+  // Tempo
+  let t = '<table><tr><th>#</th><th>abs row</th><th>samples/row</th><th>row ms</th><th>≈ BPM</th></tr>';
+  m.tempoTable.forEach((e, i) => {
+    const ms = e.samplesPerRow / rate * 1000;
+    t += `<tr><td class=num>${i}</td><td class=num>${e.row}</td><td class=num>${e.samplesPerRow}</td>
+      <td class=num>${ms.toFixed(2)}</td><td class=num>${(15 * rate / e.samplesPerRow).toFixed(1)}</td></tr>`;
+  });
+  h += accordion('tempo', 'Tempo table', m.tempoEventCount + ' event(s)', t + '</table>' + hexEditor(m.sections[1]));
+
+  // Orders
+  let abs = 0;
+  let o = '<table><tr><th>#</th><th>pat ch0</th><th>pat ch1</th><th>pat ch2</th><th>playLength</th><th>rows</th></tr>';
+  m.orders.forEach((e, i) => {
+    o += `<tr id="ord-${i}"><td class=num>${i}</td><td class=num>${e.pat[0]}</td><td class=num>${e.pat[1]}</td>
+      <td class=num>${e.pat[2]}</td><td class=num>${e.playLength}</td><td class=num>${abs}..${abs + e.playLength - 1}</td></tr>`;
+    abs += e.playLength;
+  });
+  h += accordion('orders', 'Order table', m.orderCount + ' order(s), ' + abs + ' rows total', o + '</table>' + hexEditor(m.sections[2]));
+
+  // Pattern directory
+  let pd = '<table><tr><th>ch</th><th>#</th><th>offset</th><th>phys. length</th></tr>';
+  m.patternDir.forEach(e => { pd += `<tr><td>${e.ch}</td><td class=num>${e.idx}</td><td class=num>$${hx(e.offset, 4)}</td><td class=num>${e.length}</td></tr>`; });
+  h += accordion('patdir', 'Pattern directory', m.patternDir.length + ' entries', pd + '</table>' + hexEditor(m.sections[3]));
+
+  // Pattern viewer
+  h += accordion('patterns', 'Pattern viewer', 'decompressed, tracker style', patternViewerHtml(), true);
+
+  // Wavetables
+  let w = '<div class="grid">';
+  m.wavetables.forEach((wt, i) => {
+    w += `<div class="card"><strong>Wavetable ${i}</strong><br><canvas id="wt-${i}" width="268" height="64"></canvas>
+      <div style="margin-top:6px"><button class="sec" data-wtplay="${i}">▶</button>
+      <select id="wtnote-${i}">${m.freqTable.map((f, n) => `<option value="${n}">${noteName(inferred[n])} (${(f * rate / 65536).toFixed(1)} Hz)</option>`).join('')}</select></div></div>`;
+  });
+  h += accordion('wavetables', 'Wavetables', m.I + ' × 256 bytes', w + '</div>' + hexEditor(m.sections.find(s => s.id === 'wavetables')));
+
+  // Freq tables
+  let ft = '<table><tr><th>idx</th><th>note</th><th>inc (16-bit)</th><th>Hz @ rate</th>';
+  if (v4) ft += '<th>PCM incLo</th><th>PCM incHi</th><th>PCM note</th>';
+  ft += '</tr>';
+  m.freqTable.forEach((f, i) => {
+    ft += `<tr><td class=num>${i}</td><td>${noteName(inferred[i])}</td><td class=num>$${hx(f, 4)}</td><td class=num>${(f * rate / 65536).toFixed(2)}</td>`;
+    if (v4) {
+      const e = m.pcmFreqTable[i];
+      ft += `<td class=num>$${hx(e.lo, 4)}</td><td class=num>$${hx(e.hi, 4)}</td><td>${noteName(inferredPCM[i])}</td>`;
+    }
+    ft += '</tr>';
+  });
+  h += accordion('freq', 'Frequency tables', 'N=' + m.N, ft + '</table>' +
+    hexEditor(m.sections.find(s => s.id === 'freq')) +
+    (v4 ? hexEditor(m.sections.find(s => s.id === 'pcmfreq')) : ''));
+
+  // Volume tables
+  let vt = '<table><tr><th>vol</th>' + Array.from({ length: 22 }, (_, i) => `<th class=num>${i}</th>`).join('') + '</tr>';
+  m.volumeTables.forEach((row, i) => { vt += `<tr><td class=num>${i}</td>` + row.map(v => `<td class=num>${v}</td>`).join('') + '</tr>'; });
+  h += accordion('vol', 'Volume tables', m.V + ' × 22', vt + '</table>' + hexEditor(m.sections.find(s => s.id === 'vol')));
+
+  // Samples (v4)
+  if (v4) {
+    let s = '';
+    m.sampleDir.forEach((sd, i) => {
+      s += `<div class="card"><strong>Sample ${i}</strong> <span class="small">offset ${sd.offset}, ${sd.length} bytes</span><br>
+        <canvas id="sm-${i}" width="268" height="64"></canvas>
+        <div style="margin-top:6px"><button class="sec" data-smplay="${i}">▶</button>
+        <select id="smnote-${i}">${m.pcmFreqTable.map((e, n) => `<option value="${n}">${noteName(inferredPCM[n])}</option>`).join('')}</select></div></div>`;
+    });
+    h += accordion('samples', 'Samples', m.S + ' sample(s), ' + m.sampleData.length + ' bytes',
+      '<div class="grid">' + s + '</div>' +
+      hexEditor(m.sections.find(s => s.id === 'sampledir')) +
+      hexEditor(m.sections.find(s => s.id === 'sampledata')));
+  }
+
+  $('views').innerHTML = h;
+  fillHexEditors(); drawWaves(); drawSamples(); bindViewEvents();
+}
+
+function patternViewerHtml() {
+  let h = '<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px">';
+  for (let ch = 0; ch < 3; ch++) {
+    h += `<label class="small">ch${ch} pattern <select id="pv-${ch}">` +
+      model.patterns[ch].map((p, i) => `<option value="${i}">${i}</option>`).join('') + '</select></label>';
+  }
+  h += '</div><div style="display:flex;gap:14px;flex-wrap:wrap" id="pv-tables"></div>';
+  return h;
+}
+
+function renderPatternTables() {
+  const m = model, v4 = m.version === 4;
+  let h = '';
+  for (let ch = 0; ch < 3; ch++) {
+    const pi = parseInt($('pv-' + ch).value, 10) || 0;
+    const pat = m.patterns[ch][pi];
+    if (!pat) { h += `<div class="small">ch${ch}: no pattern</div>`; continue; }
+    const rows = [];
+    pat.records.forEach(r => { for (let i = 0; i <= r.b3; i++) rows.push({ r, rep: i > 0 }); });
+    h += `<div><div class="small">ch${ch} pattern ${pi} — ${rows.length} rows (${pat.records.length} records)</div>
+      <table><tr><th>#</th><th>note</th><th>${v4 && ch === 2 ? 'sample' : 'ins'}</th><th>vol</th><th>raw</th></tr>`;
+    rows.forEach((x, ri) => {
+      const r = x.r;
+      let note, cls = '';
+      if (v4 && ch === 2) {
+        if (r.b0 === 0xFF) { note = '···'; cls = 'cont'; }
+        else if (r.b0 === 0x60) { note = 'OFF'; cls = 'off'; }
+        else { note = 'TRG ' + noteName(inferredPCM[r.b0]); cls = 'trg'; }
+      } else {
+        note = r.b0 < m.N ? noteName(inferred[r.b0]) : '?' + r.b0;
+      }
+      h += `<tr class="${x.rep ? '' : ''}"><td class=num>${ri}</td><td class="${cls}">${note}</td>
+        <td class=num>${v4 && ch === 2 && r.b0 === 0xFF ? '·' : r.b1}</td><td class=num>${r.b2}</td>
+        <td class="small mono">${hx(r.b0, 2)} ${hx(r.b1, 2)} ${hx(r.b2, 2)} ${hx(r.b3, 2)}${x.rep ? ' (rep)' : ''}</td></tr>`;
+    });
+    h += '</table></div>';
+  }
+  $('pv-tables').innerHTML = h;
+}
+
+function fillHexEditors() {
+  model.sections.forEach(s => {
+    const ta = $('hex-' + s.id);
+    if (ta) ta.value = hexDump(masterBuf.subarray(s.off, s.off + s.size), s.off);
+  });
+}
+
+function drawWave(canvas, bytes, color) {
+  const c = canvas.getContext('2d'), w = canvas.width, hgt = canvas.height;
+  c.clearRect(0, 0, w, hgt); c.strokeStyle = color; c.beginPath();
+  for (let x = 0; x < w; x++) {
+    const v = bytes[Math.floor(x * bytes.length / w)] / 255;
+    const y = hgt - 1 - v * (hgt - 2);
+    x === 0 ? c.moveTo(x, y) : c.lineTo(x, y);
+  }
+  c.stroke();
+}
+function drawWaves() { model.wavetables.forEach((wt, i) => { const c = $('wt-' + i); if (c) drawWave(c, wt, '#4fa3ff'); }); }
+function drawSamples() {
+  model.sampleDir.forEach((sd, i) => {
+    const c = $('sm-' + i);
+    if (c) drawWave(c, model.sampleData.subarray(sd.offset, sd.offset + sd.length).map(v => v * 255 / 21), '#8bc34a');
+  });
+}
+
+function bindViewEvents() {
+  document.querySelectorAll('[data-apply]').forEach(b => b.onclick = () => {
+    const s = model.sections.find(x => x.id === b.dataset.apply);
+    const msg = $('hexmsg-' + s.id);
+    try {
+      const bytes = parseHex($('hex-' + s.id).value, s.size);
+      masterBuf.set(bytes, s.off);
+      msg.innerHTML = ' <span class="ok">applied</span>';
+      loadFile(masterBuf.buffer.slice(0), masterName);
+    } catch (e) { msg.innerHTML = ' <span class="err">' + esc(e.message) + '</span>'; }
+  });
+  for (let ch = 0; ch < 3; ch++) { const s = $('pv-' + ch); if (s) s.onchange = renderPatternTables; }
+  renderPatternTables();
+  document.querySelectorAll('[data-wtplay]').forEach(b => b.onclick = () => {
+    const i = +b.dataset.wtplay, note = +$('wtnote-' + i).value;
+    const c = ctx(), rate = c.sampleRate, dur = 1.2, n = Math.floor(rate * dur);
+    const out = new Float32Array(n);
+    const inc = model.freqTable[note], vt = model.volumeTables[model.V - 1], wt = model.wavetables[i];
+    let phase = 0;
+    for (let t = 0; t < n; t++) {
+      phase = (phase + Math.round(inc * 7874 / rate)) & 0xFFFF; // approximate pitch at ctx rate
+      out[t] = (vt[Math.min(wt[phase >> 8], 21)] / 21) * 0.9;
+    }
+    playBuffer(out, rate);
+  });
+  document.querySelectorAll('[data-smplay]').forEach(b => b.onclick = () => {
+    const i = +b.dataset.smplay, note = +$('smnote-' + i).value;
+    const sd = model.sampleDir[i], e = model.pcmFreqTable[note];
+    const inc = e.lo + e.hi * 65536, vt = model.volumeTables[model.V - 1];
+    const step = inc / 65536, n = step > 0 ? Math.floor(sd.length / step) : 0;
+    const out = new Float32Array(n);
+    for (let t = 0; t < n; t++) out[t] = (vt[Math.min(model.sampleData[sd.offset + Math.floor(t * step)], 21)] / 21) * 0.9;
+    playBuffer(out, currentRate());
+  });
+}
+
+/* ---------------- Song playback ---------------- */
+function tickPlayhead() {
+  if (!playInfo) { $('playstatus').textContent = ''; return; }
+  const el = ctx().currentTime - playInfo.start;
+  if (el >= playInfo.dur) { $('playstatus').textContent = 'finished'; playInfo = null; return; }
+  const sample = Math.floor(el * playInfo.rate);
+  const log = playInfo.rowLog;
+  let lo = 0, hi = log.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (log[mid].sample <= sample) lo = mid; else hi = mid - 1; }
+  const e = log[lo];
+  $('playstatus').textContent = `▶ row ${e.row} · order ${e.order} · ${el.toFixed(1)}s`;
+  document.querySelectorAll('tr.cur').forEach(tr => tr.classList.remove('cur'));
+  const tr = $('ord-' + Math.max(0, e.order - 1));
+  if (tr) tr.classList.add('cur');
+  requestAnimationFrame(tickPlayhead);
+}
+
+$('play').onclick = () => {
+  if (!model) return;
+  const rate = currentRate(), loops = +$('loops').value;
+  $('playstatus').textContent = 'rendering…';
+  setTimeout(() => {
+    lastRender = renderSong(model, rate, loops);
+    lastRender.rate = rate;
+    const p = playBuffer(lastRender.data, rate);
+    playInfo = { start: p.start, dur: p.dur, rate, rowLog: lastRender.rowLog };
+    tickPlayhead();
+  }, 30);
+};
+$('stop').onclick = stopAudio;
+$('wav').onclick = () => {
+  if (!lastRender) return;
+  const d = lastRender.data, rate = lastRender.rate, n = d.length;
+  const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  ws(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); ws(8, 'WAVE'); ws(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  ws(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, d[i])) * 32767, true);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  a.download = masterName.replace(/\.\w+$/, '') + '.wav'; a.click();
+};
+$('dl').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([masterBuf], { type: 'application/octet-stream' }));
+  a.download = masterName; a.click();
+};
+
+/* ---------------- File loading ---------------- */
+$('file').onchange = e => { if (e.target.files[0]) readFile(e.target.files[0]); };
+function readFile(f) { const r = new FileReader(); r.onload = () => loadFile(r.result, f.name); r.readAsArrayBuffer(f); }
+const drop = $('drop');
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) readFile(e.dataTransfer.files[0]); };
+</script>
+</body>
+</html>
