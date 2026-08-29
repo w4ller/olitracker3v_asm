@@ -540,8 +540,15 @@ function renderViews() {
     m.sampleDir.forEach((sd, i) => {
       s += `<div class="card"><strong>Sample ${i}</strong> <span class="small">offset ${sd.offset}, ${sd.length} bytes</span><br>
         <canvas id="sm-${i}" width="268" height="64"></canvas>
-        <div style="margin-top:6px"><button class="sec" data-smplay="${i}">▶</button>
-        <select id="smnote-${i}">${m.pcmFreqTable.map((e, n) => `<option value="${n}">${noteName(inferredPCM[n])}</option>`).join('')}</select></div></div>`;
+        <div style="margin-top:6px">
+	  <button class="sec" data-smplay="${i}">▶</button>
+	  <select id="smnote-${i}">
+	    <option value="base" selected>Base — $00010000 (1 byte/loop)</option>
+	    ${m.pcmFreqTable.map((e, n) =>
+	      `<option value="${n}">${noteName(inferredPCM[n])} — $${hx(e.hi, 4)}${hx(e.lo, 4)}</option>`
+	    ).join('')}
+	  </select>
+	</div></div>`;
     });
     h += accordion('samples', 'Samples', m.S + ' sample(s), ' + m.sampleData.length + ' bytes',
       '<div class="grid">' + s + '</div>' +
@@ -619,15 +626,19 @@ function drawSamples() {
 }
 
 function bindViewEvents() {
-  document.querySelectorAll('[data-apply]').forEach(b => b.onclick = () => {
-    const s = model.sections.find(x => x.id === b.dataset.apply);
-    const msg = $('hexmsg-' + s.id);
-    try {
-      const bytes = parseHex($('hex-' + s.id).value, s.size);
-      masterBuf.set(bytes, s.off);
-      msg.innerHTML = ' <span class="ok">applied</span>';
-      loadFile(masterBuf.buffer.slice(0), masterName);
-    } catch (e) { msg.innerHTML = ' <span class="err">' + esc(e.message) + '</span>'; }
+document.querySelectorAll('[data-apply]').forEach(b => b.onclick = () => {
+  const s = model.sections.find(x => x.id === b.dataset.apply);
+  const msg = $('hexmsg-' + s.id);
+  try {
+    const bytes = parseHex($('hex-' + s.id).value, s.size);
+    masterBuf.set(bytes, s.off);
+    msg.innerHTML = ' <span class="ok">applied</span>';
+    // NON chiamare loadFile, ricarica solo l'hex editor
+    fillHexEditors();
+    // Riapri l'accordion
+    const acc = $('acc-' + s.id);
+    if (acc) acc.setAttribute('open', 'open');
+  } catch (e) { msg.innerHTML = ' <span class="err">' + esc(e.message) + '</span>'; }
   });
   for (let ch = 0; ch < 3; ch++) { const s = $('pv-' + ch); if (s) s.onchange = renderPatternTables; }
   renderPatternTables();
@@ -644,14 +655,35 @@ function bindViewEvents() {
     playBuffer(out, rate);
   });
   document.querySelectorAll('[data-smplay]').forEach(b => b.onclick = () => {
-    const i = +b.dataset.smplay, note = +$('smnote-' + i).value;
-    const sd = model.sampleDir[i], e = model.pcmFreqTable[note];
-    const inc = e.lo + e.hi * 65536, vt = model.volumeTables[model.V - 1];
-    const step = inc / 65536, n = step > 0 ? Math.floor(sd.length / step) : 0;
-    const out = new Float32Array(n);
-    for (let t = 0; t < n; t++) out[t] = (vt[Math.min(model.sampleData[sd.offset + Math.floor(t * step)], 21)] / 21) * 0.9;
-    playBuffer(out, currentRate());
-  });
+	  const i = +b.dataset.smplay;
+	  const selection = $('smnote-' + i).value;
+	  const sd = model.sampleDir[i];
+	  const vt = model.volumeTables[model.V - 1];
+
+	  // Base mode: $00010000 = exactly one source byte per MainLoop iteration.
+	  // Otherwise, read the exported 16.16 increment from the PCM note table.
+	  let inc;
+	  if (selection === 'base') {
+	    inc = 0x00010000;
+	  } else {
+	    const e = model.pcmFreqTable[parseInt(selection, 10)];
+	    inc = e.lo + e.hi * 65536;
+	  }
+
+	  const step = inc / 65536;
+	  if (step <= 0 || sd.length === 0) return;
+
+	  const n = Math.floor(sd.length / step);
+	  const out = new Float32Array(n);
+
+	  for (let t = 0; t < n; t++) {
+	    const sourceIndex = Math.floor(t * step);
+	    const raw = model.sampleData[sd.offset + sourceIndex] || 0;
+	    out[t] = (vt[Math.min(raw, 21)] / 21) * 0.9;
+	  }
+
+	  playBuffer(out, currentRate());
+	});
 }
 
 /* ---------------- Song playback ---------------- */
