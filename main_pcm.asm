@@ -309,54 +309,86 @@ oliv3_MainLoop:
 
 
         ; ---- Channel 2 (PCM sample, 32-bit phase) ----
+        ; phase2 = phase2 + freq2
+        ;
+        ; phase2lo and phase2hi form a 16.16 fixed-point accumulator.
+        ; phase2hi is the integer sample index.
+
+        ; Add fractional / low word.
         LDD     <oliv3_phase2lo
         ADDD    <oliv3_freq2lo
         STD     <oliv3_phase2lo
 
+        ; Add high word plus carry from the low-word addition.
         LDA     <oliv3_phase2hi+1
         ADCA    <oliv3_freq2hi+1
         STA     <oliv3_phase2hi+1
+
         LDA     <oliv3_phase2hi
         ADCA    <oliv3_freq2hi
         STA     <oliv3_phase2hi
 
-        ; Sample read with constant-cycle bounds check
+
+        ; ---- Read PCM sample ----
+        ;
+        ; In range:
+        ;   LDX <sampleBase2  = 5
+        ;   LEAX D,X          = 8
+        ;   LDA ,X            = 4
+        ;                       --
+        ;                       17 cycles
+        ;
+        ; Out of range:
+        ;   CLRA              = 2
+        ;   6 x NOP           = 12
+        ;   BRA               = 3
+        ;                       --
+        ;                       17 cycles
+        ;
+        ; Both paths therefore have exactly the same duration.
+
         LDD     <oliv3_phase2hi
         CMPD    <oliv3_sampleLen2
         BLO     oliv3_ch2InRange
 
-        ; out of range -> silence (matches in-range path length)
-        LDA     #$0B
+        ; Sample ended / note off:
+        ; A=0 is a guaranteed silent index in every 22-entry volume table.
+        CLRA
         NOP
         NOP
         NOP
         NOP
         NOP
         NOP
-        JMP     oliv3_ch2Merge
+        BRA     oliv3_ch2Merge
+
 
 oliv3_ch2InRange:
+        ; D = integer sample index.
         LDX     <oliv3_sampleBase2
         LEAX    D,X
         LDA     ,X
 
+
 oliv3_ch2Merge:
+        ; Apply channel-2 volume table, then add PCM to the two wavetable channels.
         LDX     <oliv3_volBase2
         LDA     A,X
         ADDA    <oliv3_sum
 
 
-        ; Send to DAC
+        ; ---- Send mixed 6-bit value to DAC ----
         STA     DAC_DATA
 
 
-        ; Row sample counter
+        ; ---- Row sample counter ----
+        ; LEAU does not update the Z flag on 6809, so CMPU is required.
         LEAU    -1,U
         CMPU    #0
         BNE     oliv3_MainLoop
 
 
-        ; End of row
+        ; ---- End of row ----
         JSR     oliv3_NextRow
 
         LDA     <oliv3_songFinished
@@ -365,10 +397,10 @@ oliv3_ch2Merge:
         CLR     <oliv3_songFinished
         JSR     oliv3_ResetTempo
 
+
 oliv3_noSongRestart:
         LDU     <oliv3_samplesPerRow
         JMP     oliv3_MainLoop
-
 
 oliv3_ResetTempo:
         ; playRow = 0
@@ -990,6 +1022,6 @@ oliv3_songFinished:    RMB 1
 ; ---------------------------------------------------------------------------
         ORG     $6000
 SONGDATA:
-        INCLUDEBIN "drum.bin"
+        INCLUDEBIN "aphexfilmpc128.1.bin"
 
         END     oliv3_START
