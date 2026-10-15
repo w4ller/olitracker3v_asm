@@ -1,4 +1,4 @@
-        ORG     $3000
+        ORG     $2100
 
 ; ---------------------------------------------------------------------------
 ; Hardware constants
@@ -16,7 +16,7 @@ ROW_SIZE        EQU     4
 oliv3_START:
         ORCC    #$50
 
-        LDA     #$40
+        LDA     #$30
         TFR     A,DP
 
         JSR     oliv3_InitDAC
@@ -425,8 +425,7 @@ oliv3_ch2Merge:
 
 
 oliv3_noSongRestart:
-        LDU     <oliv3_samplesPerRow
-        JMP     oliv3_MainLoop
+        JMP     oliv3_dispatch
 
 oliv3_ResetTempo:
         ; playRow = 0
@@ -952,7 +951,11 @@ oliv3_doneCh1:
         ; sampleBase2 = sampleDataPtr + offset
         ; sampleLen2  = length (End)
         ; loopStart   = Start del loop ($FFFF = no loop)
+        ; instrument byte: bit 7 = 1 -> wavetable condivisa, 0 -> sample PCM
         LDA     <oliv3_tempInst2
+        BMI     oliv3_trigWave2
+
+        CLR     <oliv3_ch2Mode
         LDB     #6                      ; 6 byte per entry nella directory!
         MUL
         ADDD    <oliv3_sampleDirPtr
@@ -1027,6 +1030,7 @@ oliv3_trigResetPhase2:
         BRA     oliv3_doneCh2
 
 oliv3_offCh2:
+        CLR     <oliv3_ch2Mode
         ; Note OFF / Silence: lunghezza 0 forza il bounds check a fallire subito
         LDD     #0
         STD     <oliv3_sampleLen2
@@ -1089,7 +1093,7 @@ CODE_END       EQU     *
 ; ---------------------------------------------------------------------------
 ; Direct Page variables
 ; ---------------------------------------------------------------------------
-        ORG     $4000
+        ORG     $3000
 
 oliv3_phase0:          RMB 2
 oliv3_freq0:           RMB 2
@@ -1183,8 +1187,8 @@ oliv3_songFinished:    RMB 1
 ; ---------------------------------------------------------------------------
 ; Data
 ; ---------------------------------------------------------------------------
-        ORG     $6000
+        ORG     $3100
 SONGDATA:
-        INCLUDEBIN "bettyslament2.1.bin"
+        INCLUDEBIN "bettyslament2.2.bin"
 
         END     oliv3_START

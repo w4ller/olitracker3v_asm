@@ -1,2 +1,6 @@
 
-*.lst
+.lh/.vscode/
+
+.lh/
+
+.vscode/

@@ -202,12 +202,9 @@ oliv3_START:
         LDD     <oliv3_sampleDirPtr
         PSHS    D
 
-        LDB     <oliv3_S
-        CLRA
-        LSLB
-        ROLA
-        LSLB
-        ROLA
+        LDA <oliv3_S
+        LDB #6
+        MUL
 
         ADDD    ,S++
         STD     <oliv3_sampleDataPtr
@@ -263,14 +260,25 @@ oliv3_wavesDone:
         CLR     <oliv3_phase2hi
         CLR     <oliv3_phase2hi+1
 
+                CLR     <oliv3_ch2Mode
+        CLR     <oliv3_phase2w
+        CLR     <oliv3_phase2w+1
+
 
 ; ---------------------------------------------------------------------------
 ; 9. Load first row
 ; ---------------------------------------------------------------------------
-        JSR     oliv3_NextRow
+              JSR     oliv3_NextRow
+        JMP     oliv3_dispatch
 
+; ---------------------------------------------------------------------------
+; dispatch: sceglie il MainLoop in base alla modalita' del canale 2
+; ---------------------------------------------------------------------------
+oliv3_dispatch:
         LDU     <oliv3_samplesPerRow
-
+        TST     <oliv3_ch2Mode
+        LBNE    oliv3_MainLoopWave
+        JMP     oliv3_MainLoop
 
 ; ---------------------------------------------------------------------------
 ; 10. MainLoop
@@ -351,8 +359,26 @@ oliv3_MainLoop:
         CMPD    <oliv3_sampleLen2
         BLO     oliv3_ch2InRange
 
-        ; Sample ended / note off:
-        ; A=0 is a guaranteed silent index in every 22-entry volume table.
+oliv3_ch2WrapJmp:
+        JMP     oliv3_ch2Silence         ; operando riscritto da NextRow / dal trampolino stesso
+
+oliv3_ch2Wrap:
+        LDD     <oliv3_loopBase2
+        STD     <oliv3_sampleBase2
+        LDD     <oliv3_loopLen2
+        STD     <oliv3_sampleLen2
+        CLR     <oliv3_phase2hi
+        CLR     <oliv3_phase2hi+1
+        LDX     #oliv3_ch2WrapFast
+        STX     oliv3_ch2WrapJmp+1
+        BRA     oliv3_ch2InRange
+
+oliv3_ch2WrapFast:
+        LDD     #0
+        STD     <oliv3_phase2hi
+        BRA     oliv3_ch2InRange
+
+oliv3_ch2Silence:
         CLRA
         NOP
         NOP
@@ -415,6 +441,77 @@ oliv3_ResetTempo:
         JSR     oliv3_InitTempo
 
         RTS
+
+; ---------------------------------------------------------------------------
+; MainLoop WAVETABLE: ch2 si comporta come ch0/ch1.
+; Padding 40 cicli per allineare al tempo del loop sample (C_LOOP = 200).
+; ---------------------------------------------------------------------------
+oliv3_MainLoopWave:
+
+        ; ---- Channel 0 ----
+        LDD     <oliv3_phase0
+        ADDD    <oliv3_freq0
+        STD     <oliv3_phase0
+        LDX     <oliv3_waveBase0
+        LDB     <oliv3_phase0
+        ABX
+        LDA     ,X
+        LDX     <oliv3_volBase0
+        LDA     A,X
+        STA     <oliv3_sum
+
+        ; ---- Channel 1 ----
+        LDD     <oliv3_phase1
+        ADDD    <oliv3_freq1
+        STD     <oliv3_phase1
+        LDX     <oliv3_waveBase1
+        LDB     <oliv3_phase1
+        ABX
+        LDA     ,X
+        LDX     <oliv3_volBase1
+        LDA     A,X
+        ADDA    <oliv3_sum
+        STA     <oliv3_sum
+
+        ; ---- 40 cicli di padding (D libero qui) ----
+        MUL                              ; 11
+        MUL                              ; 11
+        NOP                              ; 2 x9 = 18
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+
+        ; ---- Channel 2 (wavetable, fase 16-bit come ch0/ch1) ----
+        LDD     <oliv3_phase2w
+        ADDD    <oliv3_freq2w
+        STD     <oliv3_phase2w
+        LDX     <oliv3_waveBase2
+        LDB     <oliv3_phase2w
+        ABX
+        LDA     ,X
+        LDX     <oliv3_volBase2
+        LDA     A,X
+        ADDA    <oliv3_sum
+        STA     DAC_DATA
+
+        LEAU    -1,U
+        CMPU    #0
+        BNE     oliv3_MainLoopWave
+
+        ; ---- End of row ----
+        JSR     oliv3_NextRow
+
+        LDA     <oliv3_songFinished
+        BEQ     oliv3_noSongRestartW
+        CLR     <oliv3_songFinished
+        JSR     oliv3_ResetTempo
+oliv3_noSongRestartW:
+        JMP     oliv3_dispatch        
 
 ; ---------------------------------------------------------------------------
 ; relocChannel
@@ -799,11 +896,9 @@ oliv3_skipRead1:
         DEC     <oliv3_repeatCnt1
 
 oliv3_doneCh1:
-
-
         ; ---- Channel 2 (PCM sample) ----
         LDA     <oliv3_repeatCnt2
-        BNE     oliv3_skipRead2
+        LBNE     oliv3_skipRead2
 
         LDX     <oliv3_patternPtr2
 
@@ -834,10 +929,10 @@ oliv3_doneCh1:
         ;   else = trigger note 0..95
         LDA     <oliv3_tempNote2
         CMPA    #$FF
-        BEQ     oliv3_doneCh2
+        LBEQ     oliv3_doneCh2
 
         CMPA    #$60
-        BEQ     oliv3_offCh2
+        LBEQ     oliv3_offCh2
 
         ; ---- Trigger note ----
         ; freq2 = pcmFreqPtr + note * 4
@@ -855,18 +950,75 @@ oliv3_doneCh1:
         STD     <oliv3_freq2hi
 
         ; sampleBase2 = sampleDataPtr + offset
-        ; sampleLen2  = length
+        ; sampleLen2  = length (End)
+        ; loopStart   = Start del loop ($FFFF = no loop)
         LDA     <oliv3_tempInst2
-        LDB     #4
+        LDB     #6                      ; 6 byte per entry nella directory!
         MUL
         ADDD    <oliv3_sampleDirPtr
         TFR     D,X
-        LDD     ,X
+
+        ; 1) Calcola base assoluta del sample in RAM
+        LDD     ,X                      ; offset relativo
         ADDD    <oliv3_sampleDataPtr
         STD     <oliv3_sampleBase2
+
+        ; 2) Lunghezza totale (End)
         LDD     2,X
         STD     <oliv3_sampleLen2
 
+        ; 3) Controllo loop: Start è $FFFF?
+        LDD     4,X                     ; loopStart
+        CMPD    #$FFFF
+        BEQ     oliv3_trigNoLoop2
+
+        ; --- Sample CON loop: precomputa parametri ---
+        ; oliv3_loopBase2 = sampleBase2 + loopStart
+        ADDD    <oliv3_sampleBase2
+        STD     <oliv3_loopBase2
+
+        ; oliv3_loopLen2 = End - loopStart
+        LDD     2,X                     ; rileggi End
+        SUBD    4,X                     ; End - Start
+        STD     <oliv3_loopLen2
+
+        ; Imposta il salto di wrap alla routine di transizione (prima ripetizione)
+        LDD     #oliv3_ch2Wrap
+        STD     oliv3_ch2WrapJmp+1
+        BRA     oliv3_trigResetPhase2
+
+        ; ---------------------------------------------------------------------------
+; Trigger WAVETABLE sul canale 2
+; Usa waveTableAddrs e freqPtr, esattamente come i canali 0 e 1.
+; ---------------------------------------------------------------------------
+oliv3_trigWave2:
+        ANDA    #$7F
+        LSLA
+        LDX     #oliv3_waveTableAddrs
+        LEAX    A,X
+        LDD     ,X
+        STD     <oliv3_waveBase2
+
+        LDX     <oliv3_freqPtr
+        LDA     <oliv3_tempNote2
+        TFR     A,B
+        LSLB
+        ABX
+        LDD     ,X
+        STD     <oliv3_freq2w
+
+        CLR     <oliv3_phase2w
+        CLR     <oliv3_phase2w+1
+        LDA     #1
+        STA     <oliv3_ch2Mode
+        BRA     oliv3_doneCh2
+
+oliv3_trigNoLoop2:
+        ; Sample SENZA loop: al termine va in silenzio
+        LDD     #oliv3_ch2Silence
+        STD     oliv3_ch2WrapJmp+1
+
+oliv3_trigResetPhase2:
         ; Reset 32-bit phase
         LDD     #0
         STD     <oliv3_phase2lo
@@ -875,13 +1027,17 @@ oliv3_doneCh1:
         BRA     oliv3_doneCh2
 
 oliv3_offCh2:
-        ; Silence: length 0 forces the bounds check to fail
+        ; Note OFF / Silence: lunghezza 0 forza il bounds check a fallire subito
         LDD     #0
         STD     <oliv3_sampleLen2
         STD     <oliv3_phase2lo
         STD     <oliv3_phase2hi
-        BRA     oliv3_doneCh2
 
+        ; Indirizza il wrap verso il silenzio
+        LDD     #oliv3_ch2Silence
+        STD     oliv3_ch2WrapJmp+1
+
+        BRA     oliv3_doneCh2
 oliv3_skipRead2:
         DEC     <oliv3_repeatCnt2
 
@@ -953,8 +1109,15 @@ oliv3_freq2lo:         RMB 2
 oliv3_freq2hi:         RMB 2
 oliv3_sampleBase2:     RMB 2
 oliv3_sampleLen2:      RMB 2
+oliv3_loopBase2:        RMB 2
+oliv3_loopLen2:         RMB 2
 oliv3_volBase2:        RMB 2
 oliv3_patternPtr2:     RMB 2
+
+oliv3_ch2Mode:        RMB 1          ; 0 = sample PCM, 1 = wavetable
+oliv3_phase2w:        RMB 2          ; fase 16-bit per il percorso wave
+oliv3_freq2w:         RMB 2
+oliv3_waveBase2:      RMB 2
 
 oliv3_wavePtr:         RMB 2
 oliv3_freqPtr:         RMB 2
@@ -1022,6 +1185,6 @@ oliv3_songFinished:    RMB 1
 ; ---------------------------------------------------------------------------
         ORG     $6000
 SONGDATA:
-        INCLUDEBIN "aphexfilmpc128.1.bin"
+        INCLUDEBIN "prova3chwavetable.bin"
 
         END     oliv3_START
