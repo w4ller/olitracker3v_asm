@@ -198,7 +198,7 @@ oliv3_START:
         ADDD    ,S++
         STD     <oliv3_sampleDirPtr
 
-        ; sampleDataPtr = sampleDirPtr + S * 4
+        ; sampleDataPtr = sampleDirPtr + S * 6   (6 bytes/entry: offset, length, loopStart)
         LDD     <oliv3_sampleDirPtr
         PSHS    D
 

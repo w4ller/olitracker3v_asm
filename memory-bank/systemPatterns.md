@@ -8,17 +8,17 @@ position. All multi-byte values are **big-endian**.
 
 | Variant ID | Exporter (furnace) | Class | Player (asm) | Header | Record | Summary |
 |---|---|---|---|---|---|---|
-| `0x03` | `thomsonBin3ch.cpp` | `DivExportThomson3Ch` | `main.asm`, `main_banked.asm` | 14 B | 4 B | 3 wavetable ch + volumes + instruments |
-| `0x04` | `thomsonBin2ch1pcm.cpp` | `DivExportThomson2ch1pcm` | `main_pcm.asm`, `main_pcm_loop.asm` | 15 B | 4 B | 2 wavetable + 1 PCM(loop)/wave ch |
+| `0x03` | `thomsonBin3ch.cpp` | `DivExportThomson3Ch` | `main.asm` | 14 B | 4 B | 3 wavetable ch + volumes + instruments |
+| `0x04` | `thomsonBin2ch1pcm.cpp` | `DivExportThomson2ch1pcm` | `main_pcm_loop.asm` (`main_pcm.asm` deprecated) | 15 B | 4 B | 2 wavetable + 1 PCM(loop)/wave ch |
 | `0x05` | `thomsonBin3chSimple.cpp` | `DivExportThomson3chSimple` | `main_simple.asm` | 12 B | 2 B | 3 wavetable, no volume, fixed instrument |
-| *(none)* | `thomsonBin.cpp` | `DivExportThomson` | *(none)* | 10 B | 5 B | **LEGACY — writes NO TH3 magic** |
+| *(none)* | `thomsonBin.cpp` | `DivExportThomson` | *(none)* | 10 B | 5 B | **DEPRECATED — writes NO TH3 magic** |
 
-> **Misalignment to fix:** `thomsonBin.cpp` does **not** write a `TH3` magic.
-> It emits a legacy "SPEC-010 v0.2" header whose first byte is
+> **Resolved by deprecation:** `thomsonBin.cpp` does **not** write a `TH3`
+> magic. It emits a legacy "SPEC-010 v0.2" header whose first byte is
 > `format_version = 2`, followed by `rows_total` (BE16), `bpm`,
 > `ticks_per_row`, `instruments_count`, `pat_len`, `order_len`,
-> `pool_ch1_count`, `pool_ch2_count`. It has no matching player. This exporter
-> must be migrated to `TH3` + a variant ID byte, or removed.
+> `pool_ch1_count`, `pool_ch2_count`. It has no matching player and is now
+> **deprecated** (banner + export-time warning) rather than migrated.
 
 ## Header layouts
 

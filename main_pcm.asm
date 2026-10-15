@@ -1,3 +1,4 @@
+; DEPRECATED — superseded by main_pcm_loop.asm (variant 0x04). This player ignores the channel-2 bit-7 wavetable flag and mis-plays wavetable-on-channel-2 songs. Kept for reference, do not use for new work.
         ORG     $3000
 
 ; ---------------------------------------------------------------------------
@@ -198,7 +199,7 @@ oliv3_START:
         ADDD    ,S++
         STD     <oliv3_sampleDirPtr
 
-        ; sampleDataPtr = sampleDirPtr + S * 4
+        ; sampleDataPtr = sampleDirPtr + S * 6   (6 bytes/entry: offset, length, loopStart)
         LDD     <oliv3_sampleDirPtr
         PSHS    D
 

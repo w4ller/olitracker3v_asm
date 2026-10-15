@@ -6,80 +6,146 @@ for the [Furnace](https://github.com/tildearrow/furnace) tracker that converts
 a song into the compact binary `TH3` format played back by the assembly
 routine.
 
-The project contains two components:
+The project contains three player/exporter variants, each identified by a
+variant-ID byte in the binary header:
 
-| File | Role |
-|------|------| 
-| `main.asm` | 6809 assembly player (the "runtime") |
-| `thomsonBin3ch.cpp` | Furnace ROM-export module that produces the song binary |
+| Exporter (Furnace) | Player (6809 assembly) | Variant | Header size |
+|--------------------|------------------------|---------|-------------|
+| `thomsonBin3ch.cpp` | `main.asm` | `0x03` | 14 bytes |
+| `thomsonBin2ch1pcm.cpp` | `main_pcm_loop.asm` | `0x04` | 15 bytes |
+| `thomsonBin3chSimple.cpp` | `main_simple.asm` | `0x05` | 12 bytes |
+
+Deprecated (kept for reference, do not use for new work):
+
+| File | Role | Superseded by |
+|------|------|---------------|
+| `main_pcm.asm` | 6809 assembly player | `main_pcm_loop.asm` (variant `0x04`) |
+| `thomsonBin.cpp` (Furnace) | legacy exporter | — (legacy "SPEC-010 v0.2", no `TH3` magic, no player) |
 
 ## How it works
 
-### The player (`main.asm`)
+### The players (6809 assembly)
 
-- Written in 6809 assembly, loaded at `$3000`, with direct page at `$4000`
-  and song data included at `$6000` via `INCLUDEBIN`.
+- Written in 6809 assembly; each player has its own base address (`main.asm`
+  and `main_pcm.asm` at `$3000`, `main_pcm_loop.asm` at `$2100`) with song
+  data appended via `INCLUDEBIN`.
 - Drives the built-in 6-bit DAC through ports `$A7CD` (data) and `$A7CF`
-  (control), mixing two wavetable channels plus one PCM sample channel in
-  software.
-- Channels 0 and 1 use a 16-bit phase accumulator stepping through a 256-byte
-  wavetable; the fetched sample is then scaled through a per-volume lookup
-  table before being summed into the output sample.
-- Channel 2 uses a 32-bit phase accumulator stepping through a PCM sample
-  buffer (up to 65535 bytes); the fetched byte is scaled through the same
-  per-volume lookup table, with a constant-cycle bounds check that outputs
-  silence once the sample has played through.
+  (control), mixing up to three channels in software.
+- Wavetable channels use a phase accumulator stepping through a 256-byte
+  wavetable; the fetched sample is scaled through a per-volume lookup table
+  before being summed into the output sample.
 - The main loop costs a fixed number of cycles per iteration, so one
-  iteration equals one output sample (~7.9 kHz effective rate). A row lasts
-  `samplesPerRow` iterations, which is how tempo is realized.
+  iteration equals one output sample. A row lasts `samplesPerRow`
+  iterations, which is how tempo is realized.
 - Supports per-row **tempo events** (absolute row → new samplesPerRow),
   pattern **order list** with per-order play length, pattern **break**
   handling, and automatic song looping.
-- Patterns are stored compressed: each record is 4 bytes
-  (`noteIndex, instrument, volumeIndex, repeatCount`), where `repeatCount`
-  encodes run-length repetition of identical rows.
+- Patterns are stored compressed: a record holds
+  (`noteIndex, instrument, volumeIndex, repeatCount`) — 4 bytes for
+  `0x03`/`0x04`, 2 bytes for `0x05` — where `repeatCount` encodes
+  run-length repetition of identical rows.
 
-### The exporter (`thomsonBin3ch.cpp`)
+Variant-specific behaviour:
 
-A Furnace export module (`DivExportThomson3Ch`) that emits `thomson3ch.bin`:
+- **`0x03` — `main.asm`:** three wavetable channels.
+- **`0x04` — `main_pcm_loop.asm`:** two wavetable channels plus one channel
+  that plays either a PCM sample buffer (32-bit phase accumulator, up to
+  65535 bytes) or a wavetable, selected by bit 7 of the instrument byte. The
+  PCM path uses a constant-cycle bounds check that outputs silence once the
+  sample has played through. (`main_pcm.asm` is a deprecated predecessor that
+  ignores the channel-2 wavetable mode.)
+- **`0x05` — `main_simple.asm`:** three wavetable channels, no volume, one
+  fixed instrument per channel.
 
-- Scans all subsongs and collects only the notes, volumes and instruments
+### The exporters (Furnace)
+
+Furnace ROM-export modules (one per variant) that emit the song binary:
+
+- Scan all subsongs and collect only the notes, volumes and instruments
   actually used, building minimal lookup tables.
-- Channels 0/1 instruments must be **AMIGA / wavetable-synth** type; the first
+- Wavetable instruments must be **AMIGA / wavetable-synth** type; the first
   wavetable (`wave1`) is exported as a 256-byte waveform (padded with `0x80`).
-- Channel 2 uses **AMIGA / sample** instruments; 8-bit PCM samples are exported
-  (converted to the 0–21 range) with a per-sample directory of offsets/lengths.
+- For `0x04`, channel 2 uses **AMIGA / sample** instruments; 8-bit PCM samples
+  are exported (converted to the 0–21 range) with a per-sample directory of
+  offsets/lengths/loop points. Bit 7 of the channel-2 instrument byte selects
+  wavetable (`1`) vs PCM sample (`0`).
 - Notes are mapped to indices 0–95 (Furnace notes 60–155); `96` is the
-  pause/note-off value. Volumes are quantized to 16 levels.
+  pause/note-off value. Volumes are quantized to 16 levels (`0x03`/`0x04`).
 - Supported effects: `0Dxx` (pattern break) and `F0xx` on channel 0
   (set BPM → generates a tempo event).
-- `samplesPerRow` is derived from BPM using the measured loop cost
-  (127 cycles/iteration, 382 cycles overhead, 0.79 compensation factor).
+- `samplesPerRow` is derived from BPM using a per-variant measured loop cost.
 - Identical consecutive rows are run-length compressed into the
   `repeatCount` byte, and identical patterns shared across orders are
   deduplicated per channel.
+- Shared machinery lives in `thomson/thomsonCommon.{cpp,h}`. The legacy
+  `thomsonBin.cpp` (no `TH3` magic, "SPEC-010 v0.2") is deprecated and kept
+  only for reference.
 
 ## TH3 binary format
 
-All 16-bit values are big-endian.
+All 16-bit values are big-endian. Every file starts with the 4-byte magic
+`'T' 'H' '3'` followed by a variant-ID byte:
+
+| Variant ID | Exporter | Player | Header size |
+|------------|----------|--------|-------------|
+| `0x03` | `thomsonBin3ch.cpp` | `main.asm` | 14 bytes |
+| `0x04` | `thomsonBin2ch1pcm.cpp` | `main_pcm_loop.asm` | 15 bytes |
+| `0x05` | `thomsonBin3chSimple.cpp` | `main_simple.asm` | 12 bytes |
+
+### Header layouts
+
+`0x03` (14 bytes):
 
 | Offset | Size | Content |
 |--------|------|---------|
-| 0 | 4 | Magic `"TH3"` + version byte (`0x04`) |
+| 0 | 3 | Magic `"TH3"` |
+| 3 | 1 | Variant ID `0x03` |
 | 4 | 2 | Order count |
 | 6 | 3 | Pattern count for channels 0, 1, 2 |
-| 9 | 4 | `N` = note count, `V` = volume count, `I` = instrument count, `S` = sample count |
+| 9 | 1 | `N` = note count |
+| 10 | 1 | `V` = volume count |
+| 11 | 1 | `I` = instrument count |
+| 12 | 2 | Tempo event count |
+
+`0x04` (15 bytes):
+
+| Offset | Size | Content |
+|--------|------|---------|
+| 0 | 3 | Magic `"TH3"` |
+| 3 | 1 | Variant ID `0x04` |
+| 4 | 2 | Order count |
+| 6 | 3 | Pattern count for channels 0, 1, 2 |
+| 9 | 1 | `N` = note count |
+| 10 | 1 | `V` = volume count |
+| 11 | 1 | `I` = instrument count |
+| 12 | 1 | `S` = sample count |
 | 13 | 2 | Tempo event count |
-| 15 | … | Tempo table: 4 bytes/event (`absoluteRow`, `samplesPerRow`) |
-| … | … | Order table: 4 bytes/order (`patId0`, `patId1`, `patId2`, `playLength`) |
-| … | … | Pattern directory: 3 bytes/entry (`dataOffset` word, `physicalLength` byte) |
-| … | … | Pattern data: 4 bytes/record (`note`, `instrument`/`sample`, `volume`, `repeatCount`) |
-| … | … | Wavetables: `I` × 256 bytes |
-| … | … | Wavetable frequency table: `N` × 2 bytes (16-bit phase increments) |
-| … | … | PCM frequency table: `N` × 4 bytes (32-bit `incLo`,`incHi`) |
-| … | … | Volume tables: `V` × 22 bytes |
-| … | … | Sample directory: `S` × 4 bytes (`dataOffset`, `length`) |
-| … | … | Sample data: PCM bytes in the 0–21 range |
+
+`0x05` (12 bytes):
+
+| Offset | Size | Content |
+|--------|------|---------|
+| 0 | 3 | Magic `"TH3"` |
+| 3 | 1 | Variant ID `0x05` |
+| 4 | 2 | Order count |
+| 6 | 3 | Pattern count for channels 0, 1, 2 |
+| 9 | 1 | `N` = note count |
+| 10 | 2 | Tempo event count |
+
+### Sections (after the header, in order)
+
+| Content | Size |
+|---------|------|
+| Tempo table | `tempoEventCount` × 4 (`absoluteRow`, `samplesPerRow`) |
+| Order table | `orderCount` × 4 (`patId0`, `patId1`, `patId2`, `playLength`) |
+| Pattern directory | `(patCount0+patCount1+patCount2)` × 3 (`dataOffset` word, `physicalLength` byte) |
+| Pattern data | 4 bytes/record for `0x03`/`0x04`, 2 bytes/record for `0x05` |
+| Wavetables | `I` × 256 bytes (`0x03`/`0x04`) or 3 × 256 bytes (`0x05`) |
+| Wavetable frequency table | `N` × 2 bytes (16-bit phase increments) |
+| PCM frequency table | `N` × 4 bytes (32-bit `incLo`,`incHi`) — `0x04` only |
+| Volume tables | `V` × 22 bytes — `0x03`/`0x04` only |
+| Sample directory | `S` × 6 bytes (`dataOffset`, `length`, `loopStart`) — `0x04` only |
+| Sample data | PCM bytes in the 0–21 range — `0x04` only |
 
 Directory offsets are relative to the start of song data and are relocated
 to absolute addresses by the player at startup.
@@ -87,8 +153,11 @@ to absolute addresses by the player at startup.
 ## Building
 
 1. In Furnace, compose using 3 channels and AMIGA/wavetable instruments,
-   then export with the Thomson 3ch module to obtain the song binary.
-2. Place the binary next to `main.asm` and update the filename in:
+   then export with the exporter matching your target player
+   (`thomsonBin3ch` → `main.asm`, `thomsonBin2ch1pcm` → `main_pcm_loop.asm`,
+   `thomsonBin3chSimple` → `main_simple.asm`).
+2. Place the binary next to the player and update the filename in its
+   `INCLUDEBIN`, e.g. for `main.asm`:
    ```asm
    SONGDATA:
            INCLUDEBIN "barbarianintro0.6.bin"
@@ -98,7 +167,8 @@ to absolute addresses by the player at startup.
    lwasm --6809 --raw -o player.bin main.asm
    ```
 4. Run on real hardware or in the [DCmoto](http://dcmoto.free.fr/) emulator
-   (MO6 / PC128 mode), jumping to the entry point at `$3000`.
+   (MO6 / PC128 mode), jumping to the entry point (`$3000` for `main.asm` /
+   `main_pcm.asm`, `$2100` for `main_pcm_loop.asm`).
 
 ## Limitations
 
