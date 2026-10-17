@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TH3 .bin Inspector</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>TH3 .bin Inspector</h1>
+  <span class="subtitle">Thomson MO6 / PC128 — OliTracker 3V player data</span>
+</header>
+
+<div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose a .bin file">
+  <div class="dz-icon">⬇</div>
+  <p><strong>Drop a .bin file anywhere</strong> or click to browse</p>
+  <p class="hint">Expected: "TH3" magic + variant 0x03 / 0x04 / 0x05</p>
+</div>
+<input id="fileinput" type="file" accept=".bin,application/octet-stream" hidden>
+
+<main id="app" hidden>
+  <section class="summary">
+    <span id="variant-badge" class="badge">0x??</span>
+    <div class="summary-text">
+      <div id="variant-desc" class="desc"></div>
+      <div class="meta">Player: <code id="variant-player"></code> · Exporter: <code id="variant-exporter"></code></div>
+    </div>
+    <div id="size-info" class="size-info"></div>
+    <button id="reset-btn" class="btn" type="button">Load another file</button>
+  </section>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <section class="panel">
+    <h2>Header</h2>
+    <div class="scroll-x"><table id="header-table" class="table"></table></div>
+  </section>
+
+  <nav id="tabs" class="tabs"></nav>
+  <section id="tab-content" class="panel tab-content"></section>
+
+  <section class="panel">
+    <h2>Raw hex dump</h2>
+    <details id="hex-details">
+      <summary>Show / hide hex dump</summary>
+      <div id="section-legend" class="legend"></div>
+      <div id="hexdump" class="hexdump"></div>
+    </details>
+  </section>
+</main>
+
+<script src="manifest.js"></script>
+<script src="parser.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var app = $('app');
+  var dropzone = $('dropzone');
+  var fileinput = $('fileinput');
+
+  var state = { bytes: null, name: '', result: null, activeTab: null, hexBuilt: false };
+
+  var SECTION_LABELS = {
+    header: 'Header',
+    tempo: 'Tempo',
+    orders: 'Orders',
+    directory: 'Directory',
+    patternData: 'Pattern Data',
+    wavetables: 'Wavetables',
+    freqTable: 'Freq Table',
+    pcmFreqTable: 'PCM Freq',
+    volTable: 'Volume Table',
+    sampleDir: 'Samples',
+    sampleData: 'Sample Data'
+  };
+
+  function hex2(n) { return (n & 0xFF).toString(16).toUpperCase().padStart(2, '0'); }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function table(headers, rows) {
+    var t = el('table', 'table');
+    var thead = el('thead');
+    var tr = el('tr');
+    headers.forEach(function (h) {
+      var th = el('th', h.num ? 'num' : '', h.label);
+      tr.appendChild(th);
+    });
+    thead.appendChild(tr);
+    t.appendChild(thead);
+    var tbody = el('tbody');
+    rows.forEach(function (cells) {
+      var r = el('tr');
+      cells.forEach(function (c) {
+        var td;
+        if (c && typeof c === 'object' && c.nodeType) td = el('td');
+        else td = el('td', c && c.num ? 'num' : (c && c.dim ? 'num dim' : ''), c && c.text !== undefined ? c.text : c);
+        if (c && typeof c === 'object' && c.nodeType) td.appendChild(c);
+        r.appendChild(td);
+      });
+      tbody.appendChild(r);
+    });
+    t.appendChild(tbody);
+    var sc = el('div', 'scroll-x');
+    sc.appendChild(t);
+    return sc;
+  }
+
+  /* ---------- file loading ---------- */
+  function loadFile(file) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      state.bytes = new Uint8Array(reader.result);
+      state.name = file.name || 'memory.bin';
+      render();
+    };
+    reader.onerror = function () {
+      state.bytes = null;
+      state.result = null;
+      fatal('The file could not be read.', null);
+    };
+    reader.readAsArrayBuffer(file);
+  }
+
+  fileinput.addEventListener('change', function () {
+    if (fileinput.files && fileinput.files[0]) loadFile(fileinput.files[0]);
+  });
+
+  dropzone.addEventListener('click', function () { fileinput.click(); });
+  dropzone.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileinput.click(); }
+  });
+
+  ['dragenter', 'dragover'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) {
+      e.preventDefault();
+      dropzone.classList.add('drag');
+    });
+  });
+  document.addEventListener('dragleave', function (e) {
+    if (!e.relatedTarget) dropzone.classList.remove('drag');
+  });
+  document.addEventListener('drop', function (e) {
+    e.preventDefault();
+    dropzone.classList.remove('drag');
+    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) loadFile(f);
+  });
+
+  $('reset-btn').addEventListener('click', function () {
+    state.bytes = null;
+    state.result = null;
+    state.hexBuilt = false;
+    app.hidden = true;
+    dropzone.hidden = false;
+    fileinput.value = '';
+    $('hex-details').open = false;
+    $('hexdump').innerHTML = '';
+    $('section-legend').innerHTML = '';
+  });
+
+  /* ---------- top-level render ---------- */
+  function render() {
+    var bytes = state.bytes;
+    if (!bytes) return;
+    dropzone.hidden = true;
+    app.hidden = false;
+    $('size-info').textContent = bytes.length + ' bytes · ' + state.name;
+
+    var ident = detectVariant(bytes);
+    if (bytes.length < 4) {
+      fatal('File is too short (' + bytes.length + ' byte(s)) to contain a TH3 header.', ident);
+      return;
+    }
+    if (ident.magic !== MANIFEST.magic) {
+      fatal('Not a TH3 file: magic is "' + ident.magic + '" (expected "' + MANIFEST.magic + '").', ident);
+      return;
+    }
+    var meta = MANIFEST.variants[ident.variant];
+    if (!meta) {
+      fatal('Unknown variant ID 0x' + hex2(ident.variant) + '. Known variants: 0x03, 0x04, 0x05.', ident);
+      return;
+    }
+
+    var result = parseBin(bytes);
+    state.result = result;
+    renderSummary(result, meta);
+    renderBanner(result);
+    renderHeaderTable(result);
+    renderTabs(result);
+    resetHex();
+  }
+
+  function fatal(message, ident) {
+    state.result = null;
+    var badge = $('variant-badge');
+    badge.textContent = (ident && ident.variant !== null && ident.variant !== undefined)
+      ? '0x' + hex2(ident.variant) : '0x??';
+    badge.className = 'badge';
+    $('variant-desc').textContent = 'File could not be inspected';
+    $('variant-player').textContent = '—';
+    $('variant-exporter').textContent = '—';
+
+    var b = $('banner');
+    b.hidden = false;
+    b.className = 'banner error';
+    b.innerHTML = '<strong>Cannot inspect this file</strong><div>' + esc(message) + '</div>';
+
+    $('header-table').innerHTML = '';
+    $('tabs').innerHTML = '';
+    $('tab-content').innerHTML = '';
+    resetHex();
+  }
+
+  function renderSummary(result, meta) {
+    var badge = $('variant-badge');
+    badge.textContent = '0x' + hex2(result.variant);
+    badge.className = 'badge v' + hex2(result.variant);
+    $('variant-desc').textContent = meta.description;
+    $('variant-player').textContent = meta.player;
+    $('variant-exporter').textContent = meta.exporter;
+  }
+
+  function renderBanner(result) {
+    var b = $('banner');
+    b.hidden = false;
+    if (result.errors.length) {
+      b.className = 'banner error';
+      var html = '<strong>Structure error' + (result.errors.length > 1 ? 's' : '') +
+        ' (' + result.errors.length + ')</strong><ul>';
+      result.errors.forEach(function (e) { html += '<li>' + esc(e) + '</li>'; });
+      b.innerHTML = html + '</ul>';
+      return;
+    }
+    b.className = 'banner ok';
+    b.innerHTML = '<strong>Structure OK</strong> — expected ' + result.expectedSize +
+      ' bytes, file has ' + result.actualSize + ' bytes.';
+  }
+
+  function renderHeaderTable(result) {
+    var t = $('header-table');
+    t.innerHTML = '';
+    var layout = HEADER_LAYOUTS[result.variant] || [];
+
+    var thead = el('thead');
+    var headRow = el('tr');
+    ['Field', 'Offset', 'Size', 'Value'].forEach(function (label, i) {
+      headRow.appendChild(el('th', i > 0 ? 'num' : '', label));
+    });
+    thead.appendChild(headRow);
+    t.appendChild(thead);
+
+    var tbody = el('tbody');
+    layout.forEach(function (f) {
+      var value = result.header ? result.header[f.key] : null;
+      var row = el('tr');
+      row.appendChild(el('td', '', f.label));
+      row.appendChild(el('td', 'num dim', '0x' + f.offset.toString(16).toUpperCase()));
+      row.appendChild(el('td', 'num dim', f.size + ' B'));
+      row.appendChild(el('td', 'num', value === null ? '—' : value +
+        (f.size === 2 ? '  (0x' + Number(value).toString(16).toUpperCase() + ')' : '')));
+      tbody.appendChild(row);
+    });
+    t.appendChild(tbody);
+  }
+
+  function renderTabs(result) {
+    var tabs = $('tabs');
+    tabs.innerHTML = '';
+    var sections = MANIFEST.variants[result.variant].layout.sections;
+    state.activeTab = sections[0];
+
+    sections.forEach(function (name) {
+      var btn = el('button', 'tab' + (name === state.activeTab ? ' active' : ''),
+        SECTION_LABELS[name] || name);
+      btn.type = 'button';
+      btn.addEventListener('click', function () {
+        state.activeTab = name;
+        Array.prototype.forEach.call(tabs.children, function (child) {
+          child.classList.toggle('active', child === btn);
+        });
+        renderTabContent(result);
+      });
+      tabs.appendChild(btn);
+    });
+
+    renderTabContent(result);
+  }
+
+  function renderTabContent(result) {
+    var host = $('tab-content');
+    host.innerHTML = '';
+    var renderers = {
+      tempo: renderTempo,
+      orders: renderOrders,
+      directory: renderDirectory,
+      patternData: renderPatternData,
+      wavetables: renderWavetables,
+      freqTable: renderFreqTable,
+      pcmFreqTable: renderPcmFreq,
+      volTable: renderVolTable,
+      sampleDir: renderSamples,
+      sampleData: renderSampleData
+    };
+    var fn = renderers[state.activeTab];
+    if (!fn) {
+      host.textContent = 'No viewer for section "' + state.activeTab + '".';
+      return;
+    }
+    host.appendChild(fn(result));
+  }
+
+  /* ---------- section renderers ---------- */
+  function renderTempo(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'Tempo events'));
+    if (!result.tempo.length) {
+      wrap.appendChild(el('p', 'dim', 'No tempo events.'));
+      return wrap;
+    }
+    wrap.appendChild(table(
+      [{ label: '#', num: true }, { label: 'Row', num: true }, { label: 'Samples / row', num: true }],
+      result.tempo.map(function (e, i) {
+        return [
+          { num: true, text: i },
+          { num: true, text: e.row },
+          { num: true, text: e.samplesPerRow }
+        ];
+      })
+    ));
+    return wrap;
+  }
+
+  function renderOrders(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'Order table (' + result.orders.length + ' entries)'));
+    if (!result.orders.length) {
+      wrap.appendChild(el('p', 'dim', 'No orders.'));
+      return wrap;
+    }
+    wrap.appendChild(table(
+      [
+        { label: '#', num: true },
+        { label: 'patId0', num: true },
+        { label: 'patId1', num: true },
+        { label: 'patId2', num: true },
+        { label: 'Row remainder', num: true }
+      ],
+      result.orders.map(function (o, i) {
+        return [
+          { num: true, text: i },
+          { num: true, text: o.patId0 },
+          { num: true, text: o.patId1 },
+          { num: true, text: o.patId2 },
+          { num: true, text: o.rowRemain }
+        ];
+      })
+    ));
+    return wrap;
+  }
+
+  function renderDirectory(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'Pattern directory'));
+    wrap.appendChild(el('p', 'dim',
+      'Offsets are relative to the file start; the player adds SONGDATA when loading.'));
+    var rowSize = MANIFEST.variants[result.variant].layout.rowSize;
+
+    for (var ch = 0; ch < 3; ch++) {
+      var entries = result.directory[ch];
+      wrap.appendChild(el('h3', '', 'Channel ' + ch + ' — ' + entries.length + ' pattern(s)'));
+      if (!entries.length) {
+        wrap.appendChild(el('p', 'dim', 'No patterns.'));
+        continue;
+      }
+      wrap.appendChild(table(
+        [
+          { label: '#', num: true },
+          { label: 'Data offset', num: true },
+          { label: 'Physical records', num: true },
+          { label: 'Bytes', num: true }
+        ],
+        entries.map(function (e, i) {
+          return [
+            { num: true, text: i },
+            { num: true, text: e.offset + ' (0x' + e.offset.toString(16).toUpperCase() + ')' },
+            { num: true, text: e.length },
+            { num: true, text: e.length * rowSize }
+          ];
+        })
+      ));
+    }
+    return wrap;
+  }
+
+  function renderPatternData(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'Pattern data (RLE records)'));
+    var v = result.variant;
+    var rowSize = MANIFEST.variants[v].layout.rowSize;
+
+    for (var ch = 0; ch < 3; ch++) {
+      var patterns = result.patternData[ch];
+      wrap.appendChild(el('h3', '', 'Channel ' + ch + ' — ' + patterns.length + ' pattern(s)'));
+      if (!patterns.length) {
+        wrap.appendChild(el('p', 'dim', 'No patterns.'));
+        continue;
+      }
+
+      patterns.forEach(function (p) {
+        var caption = el('p', 'dim');
+        caption.style.margin = '10px 0 4px';
+        caption.textContent = 'Pattern ' + p.index + ' · offset ' + p.offset +
+          ' (0x' + p.offset.toString(16).toUpperCase() + ') · ' + p.length +
+          ' record(s) · ' + p.totalRows + ' row(s) after RLE';
+        wrap.appendChild(caption);
+
+        if (!p.records.length) {
+          wrap.appendChild(el('p', 'dim', '(no records)'));
+          return;
+        }
+
+        var headers;
+        var rows;
+        if (rowSize === 2) {
+          headers = [
+            { label: '#', num: true }, { label: 'Note', num: true }, { label: 'Repeat', num: true }
+          ];
+          rows = p.records.map(function (r, i) {
+            return [
+              { num: true, text: i }, { num: true, text: r.note }, { num: true, text: r.repeat }
+            ];
+          });
+        } else if (v === 0x04 && ch === 2) {
+          headers = [
+            { label: '#', num: true }, { label: 'Note', num: true }, { label: 'Mode' },
+            { label: 'Sample / wave', num: true }, { label: 'Volume', num: true },
+            { label: 'Repeat', num: true }
+          ];
+          rows = p.records.map(function (r, i) {
+            return [
+              { num: true, text: i },
+              { num: true, text: r.note },
+              el('span', 'chip', r.wavetableMode ? 'Wavetable' : 'PCM'),
+              { num: true, text: r.insOrSample },
+              { num: true, text: r.volume },
+              { num: true, text: r.repeat }
+            ];
+          });
+        } else {
+          headers = [
+            { label: '#', num: true }, { label: 'Note', num: true },
+            { label: 'Instrument', num: true }, { label: 'Volume', num: true },
+            { label: 'Repeat', num: true }
+          ];
+          rows = p.records.map(function (r, i) {
+            return [
+              { num: true, text: i }, { num: true, text: r.note },
+              { num: true, text: r.instrument }, { num: true, text: r.volume },
+              { num: true, text: r.repeat }
+            ];
+          });
+        }
+        wrap.appendChild(table(headers, rows));
+      });
+    }
+    return wrap;
+  }
+
+  function drawWave(canvas, values, color) {
+    var ctx = canvas.getContext('2d');
+    var W = canvas.width;
+    var H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    if (!values.length) return;
+
+    var min = Math.min.apply(null, values);
+    var max = Math.max.apply(null, values);
+    if (min > 0) min = 0;
+    if (max < 0) max = 0;
+    var span = (max - min) || 1;
+    var pad = 8;
+
+    function y(v) { return H - pad - ((v - min) / span) * (H - pad * 2); }
+
+    if (min < 0 && max > 0) {
+      ctx.strokeStyle = '#2a3140';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, y(0));
+      ctx.lineTo(W, y(0));
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for (var i = 0; i < values.length; i++) {
+      var x = values.length === 1 ? 0 : (i / (values.length - 1)) * (W - 1);
+      if (i === 0) ctx.moveTo(x, y(values[i]));
+      else ctx.lineTo(x, y(values[i]));
+    }
+    ctx.stroke();
+  }
+
+  function hexLines(bytes, perLine) {
+    var lines = [];
+    for (var i = 0; i < bytes.length; i += perLine) {
+      var chunk = bytes.slice(i, i + perLine);
+      lines.push(chunk.map(function (b) {
+        return (b & 0xFF).toString(16).toUpperCase().padStart(2, '0');
+      }).join(' '));
+    }
+    return lines.join('\n');
+  }
+
+  function renderWavetables(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'Wavetables (' + result.wavetables.length + ' × 256 bytes)'));
+    if (!result.wavetables.length) {
+      wrap.appendChild(el('p', 'dim', 'No wavetables.'));
+      return wrap;
+    }
+
+    var grid = el('div', 'wave-grid');
+    result.wavetables.forEach(function (wave, i) {
+      var card = el('div', 'wave-card');
+      var head = el('header');
+      head.appendChild(el('span', '', 'Wavetable ' + i));
+
+      var btn = el('button', 'mini-btn', 'Hex');
+      btn.type = 'button';
+      btn.addEventListener('click', function () {
+        card.classList.toggle('show-hex');
+        btn.textContent = card.classList.contains('show-hex') ? 'Hide hex' : 'Hex';
+      });
+      head.appendChild(btn);
+      card.appendChild(head);
+
+      var canvas = el('canvas');
+      canvas.width = 512;
+      canvas.height = 144;
+      card.appendChild(canvas);
+      card.appendChild(el('div', 'wave-hex', hexLines(wave, 16)));
+
+      grid.appendChild(card);
+      drawWave(canvas, wave, '#6cb6ff');
+    });
+    wrap.appendChild(grid);
+    return wrap;
+  }
+
+  function renderFreqTable(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'Frequency table (' + result.freqTable.length + ' × BE16)'));
+    if (!result.freqTable.length) {
+      wrap.appendChild(el('p', 'dim', 'No frequency entries.'));
+      return wrap;
+    }
+    wrap.appendChild(table(
+      [
+        { label: 'Note index', num: true },
+        { label: 'Value', num: true },
+        { label: 'Hex', num: true }
+      ],
+      result.freqTable.map(function (v, i) {
+        return [
+          { num: true, text: i },
+          { num: true, text: v },
+          { num: true, text: '0x' + v.toString(16).toUpperCase().padStart(4, '0') }
+        ];
+      })
+    ));
+    return wrap;
+  }
+
+  function renderPcmFreq(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'PCM frequency table (' + result.pcmFreqTable.length + ' entries)'));
+    wrap.appendChild(el('p', 'dim',
+      'Each entry is (incLo BE16, incHi BE16); the 32-bit increment is (incHi << 16) | incLo.'));
+    if (!result.pcmFreqTable.length) {
+      wrap.appendChild(el('p', 'dim', 'No PCM frequency entries.'));
+      return wrap;
+    }
+    wrap.appendChild(table(
+      [
+        { label: 'Note index', num: true },
+        { label: 'Increment (dec)', num: true },
+        { label: 'Increment (hex)', num: true }
+      ],
+      result.pcmFreqTable.map(function (v, i) {
+        return [
+          { num: true, text: i },
+          { num: true, text: v },
+          { num: true, text: '0x' + v.toString(16).toUpperCase().padStart(8, '0') }
+        ];
+      })
+    ));
+    return wrap;
+  }
+
+  function renderVolTable(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'Volume table (' + result.volTable.length + ' × 22)'));
+    if (!result.volTable.length) {
+      wrap.appendChild(el('p', 'dim', 'No volume rows.'));
+      return wrap;
+    }
+
+    var t = el('table', 'table');
+    var head = '<thead><tr><th class="num">Volume</th>';
+    for (var i = 0; i < 22; i++) head += '<th class="num">' + i + '</th>';
+    t.innerHTML = head + '</tr></thead>';
+
+    var tbody = el('tbody');
+    result.volTable.forEach(function (row, vi) {
+      var tr = el('tr');
+      tr.appendChild(el('td', 'num', vi));
+      row.forEach(function (v) { tr.appendChild(el('td', 'num', v)); });
+      tbody.appendChild(tr);
+    });
+    t.appendChild(tbody);
+
+    var sc = el('div', 'scroll-x');
+    sc.appendChild(t);
+    wrap.appendChild(sc);
+    return wrap;
+  }
+
+  function renderSamples(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'Samples (' + result.sampleDir.length + ')'));
+    wrap.appendChild(el('p', 'dim',
+      'Directory offsets are relative to the sample-data block; file offsets are resolved for you.'));
+    if (!result.sampleDir.length) {
+      wrap.appendChild(el('p', 'dim', 'No samples.'));
+      return wrap;
+    }
+
+    wrap.appendChild(table(
+      [
+        { label: '#', num: true },
+        { label: 'Offset (rel.)', num: true },
+        { label: 'Length', num: true },
+        { label: 'Loop start', num: true },
+        { label: 'File offset', num: true }
+      ],
+      result.sampleDir.map(function (s, i) {
+        return [
+          { num: true, text: i },
+          { num: true, text: s.offset },
+          { num: true, text: s.length },
+          { num: true, text: s.loopStart === 0xFFFF ? 'none (0xFFFF)' : s.loopStart },
+          { num: true, text: s.dataOffset + ' (0x' + s.dataOffset.toString(16).toUpperCase() + ')' }
+        ];
+      })
+    ));
+
+    result.sampleDir.forEach(function (s, i) {
+      var card = el('div', 'sample-card');
+      var caption = 'Sample ' + i + ' — ' + s.length + ' byte(s)';
+      if (s.loopStart !== 0xFFFF) caption += ', loop at ' + s.loopStart;
+      card.appendChild(el('header', '', caption));
+
+      var canvas = el('canvas');
+      canvas.width = 1024;
+      canvas.height = 180;
+      card.appendChild(canvas);
+      wrap.appendChild(card);
+      drawWave(canvas, s.bytes, '#b29bff');
+    });
+
+    return wrap;
+  }
+
+  function renderSampleData(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'Sample data block (' + result.sampleData.length + ' bytes)'));
+    if (!result.sampleData.length) {
+      wrap.appendChild(el('p', 'dim', 'Sample data block is empty.'));
+      return wrap;
+    }
+    var pre = el('div', 'wave-hex mono', hexLines(result.sampleData, 16));
+    pre.style.display = 'block';
+    wrap.appendChild(pre);
+    return wrap;
+  }
+
+  /* ---------- hex dump ---------- */
+  function sectionAt(sections, offset) {
+    for (var i = 0; i < sections.length; i++) {
+      if (offset >= sections[i].start && offset < sections[i].end) return sections[i];
+    }
+    return null;
+  }
+
+  function setHighlight(name, on) {
+    var bytes = $('hexdump').querySelectorAll('.hex-byte[data-section="' + name + '"]');
+    for (var i = 0; i < bytes.length; i++) bytes[i].classList.toggle('hl', on);
+    var chips = $('section-legend').children;
+    for (var j = 0; j < chips.length; j++) {
+      if (chips[j].dataset.section === name) chips[j].classList.toggle('active', on);
+    }
+  }
+
+  function resetHex() {
+    state.hexBuilt = false;
+    $('hexdump').innerHTML = '';
+    $('section-legend').innerHTML = '';
+    if ($('hex-details').open && state.bytes) {
+      buildHex(state.result);
+      state.hexBuilt = true;
+    }
+  }
+
+  function buildHex(result) {
+    var dump = $('hexdump');
+    var legend = $('section-legend');
+    dump.innerHTML = '';
+    legend.innerHTML = '';
+
+    var bytes = state.bytes;
+    if (!bytes) return;
+    var sections = (result && result.sections) ? result.sections : [];
+
+    sections.forEach(function (sec) {
+      var chip = el('button', 'chip', SECTION_LABELS[sec.name] || sec.name);
+      chip.type = 'button';
+      chip.title = 'Bytes ' + sec.start + '–' + sec.end;
+      chip.dataset.section = sec.name;
+      chip.addEventListener('mouseenter', function () { setHighlight(sec.name, true); });
+      chip.addEventListener('mouseleave', function () { setHighlight(sec.name, false); });
+      chip.addEventListener('click', function () {
+        var start = sec.start - (sec.start % 16);
+        var row = dump.querySelector('.hex-row[data-row-start="' + start + '"]');
+        if (row) row.scrollIntoView({ block: 'center' });
+      });
+      legend.appendChild(chip);
+    });
+
+    var frag = document.createDocumentFragment();
+    for (var base = 0; base < bytes.length; base += 16) {
+      var rowEl = el('div', 'hex-row');
+      rowEl.dataset.rowStart = base;
+      rowEl.appendChild(el('span', 'hex-off', base.toString(16).toUpperCase().padStart(6, '0')));
+
+      var hex = el('span', 'hex-bytes');
+      var ascii = '';
+      for (var i = 0; i < 16; i++) {
+        var addr = base + i;
+        if (addr >= bytes.length) {
+          hex.appendChild(document.createTextNode('   '));
+          ascii += ' ';
+          continue;
+        }
+        var b = bytes[addr];
+        var span = el('span', 'hex-byte', b.toString(16).toUpperCase().padStart(2, '0'));
+        var sec = sectionAt(sections, addr);
+        if (sec) span.dataset.section = sec.name;
+        else span.classList.add('beyond');
+        hex.appendChild(span);
+        hex.appendChild(document.createTextNode(' '));
+        ascii += (b >= 32 && b < 127) ? String.fromCharCode(b) : '.';
+      }
+
+      rowEl.appendChild(hex);
+      rowEl.appendChild(el('span', 'hex-ascii', ascii));
+      frag.appendChild(rowEl);
+    }
+    dump.appendChild(frag);
+  }
+
+  $('hex-details').addEventListener('toggle', function () {
+    if (this.open && state.bytes && !state.hexBuilt) {
+      buildHex(state.result);
+      state.hexBuilt = true;
+    }
+  });
+})();
+
+
+
+
+
+
+</script>
+</body>
+</html>

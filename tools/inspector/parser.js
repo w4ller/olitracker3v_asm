@@ -1,0 +1,550 @@
+/*
+ * TH3 .bin parsers — one function per variant.
+ *
+ * Classic script (not an ES module) so the page works over file://. All
+ * multi-byte fields are big-endian, matching the exporters/players. Every
+ * section offset is derived from the header counts exactly as the 6809
+ * players compute them (see memory-bank/systemPatterns.md).
+ *
+ * Each parse function returns:
+ *   { variant, magic, header, tempo, orders, directory, patternData,
+ *     wavetables, freqTable, [pcmFreqTable], [volTable], [sampleDir],
+ *     [sampleData], expectedSize, actualSize, errors, sections }
+ */
+'use strict';
+
+const TH3_MAGIC = 'TH3';
+
+function asBytes(data) {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  throw new TypeError('Expected an ArrayBuffer or Uint8Array');
+}
+
+function hexByte(n) {
+  return (n & 0xFF).toString(16).toUpperCase().padStart(2, '0');
+}
+
+function detectVariant(bytes) {
+  const b = asBytes(bytes);
+  if (b.length < 3) return { magic: null, variant: null };
+  const magic = String.fromCharCode(b[0], b[1], b[2]);
+  return { magic: magic, variant: b.length >= 4 ? b[3] : null };
+}
+
+/* Bounds-checked big-endian reader. An out-of-range read records an error and
+ * returns 0 instead of throwing, so a corrupt file can still be inspected. */
+function makeReader(bytes, errors) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const size = bytes.byteLength;
+
+  function fail(off, len, what) {
+    errors.push('Out-of-bounds read: ' + what + ' (offset ' + off + ', ' + len +
+      ' byte(s), file is ' + size + ' byte(s))');
+  }
+
+  return {
+    bytes: bytes,
+    size: size,
+    u8: function (off, what) {
+      if (off < 0 || off + 1 > size) { fail(off, 1, what); return 0; }
+      return view.getUint8(off);
+    },
+    u16: function (off, what) {
+      if (off < 0 || off + 2 > size) { fail(off, 2, what); return 0; }
+      return view.getUint16(off, false);
+    },
+    u32FromWords: function (off, what) {
+      const lo = this.u16(off, what + '.lo');
+      const hi = this.u16(off + 2, what + '.hi');
+      return (hi * 0x10000 + lo) >>> 0;
+    },
+    slice: function (off, len, what) {
+      if (off < 0 || len < 0 || off + len > size) {
+        fail(off, len, what);
+        return new Uint8Array(0);
+      }
+      return bytes.subarray(off, off + len);
+    }
+  };
+}
+
+/* Header field layouts (offset/size in bytes, big-endian when size is 2). */
+const HEADER_LAYOUTS = {
+  3: [
+    { key: 'orderCount', label: 'orderCount', offset: 4, size: 2 },
+    { key: 'patCount0', label: 'patCount0', offset: 6, size: 1 },
+    { key: 'patCount1', label: 'patCount1', offset: 7, size: 1 },
+    { key: 'patCount2', label: 'patCount2', offset: 8, size: 1 },
+    { key: 'N', label: 'N (notes)', offset: 9, size: 1 },
+    { key: 'V', label: 'V (volumes)', offset: 10, size: 1 },
+    { key: 'I', label: 'I (instruments)', offset: 11, size: 1 },
+    { key: 'tempoEventCount', label: 'tempoEventCount', offset: 12, size: 2 }
+  ],
+  4: [
+    { key: 'orderCount', label: 'orderCount', offset: 4, size: 2 },
+    { key: 'patCount0', label: 'patCount0', offset: 6, size: 1 },
+    { key: 'patCount1', label: 'patCount1', offset: 7, size: 1 },
+    { key: 'patCount2', label: 'patCount2', offset: 8, size: 1 },
+    { key: 'N', label: 'N (notes)', offset: 9, size: 1 },
+    { key: 'V', label: 'V (volumes)', offset: 10, size: 1 },
+    { key: 'I', label: 'I (instruments)', offset: 11, size: 1 },
+    { key: 'S', label: 'S (samples)', offset: 12, size: 1 },
+    { key: 'tempoEventCount', label: 'tempoEventCount', offset: 13, size: 2 }
+  ],
+  5: [
+    { key: 'orderCount', label: 'orderCount', offset: 4, size: 2 },
+    { key: 'patCount0', label: 'patCount0', offset: 6, size: 1 },
+    { key: 'patCount1', label: 'patCount1', offset: 7, size: 1 },
+    { key: 'patCount2', label: 'patCount2', offset: 8, size: 1 },
+    { key: 'N', label: 'N (notes)', offset: 9, size: 1 },
+    { key: 'tempoEventCount', label: 'tempoEventCount', offset: 10, size: 2 }
+  ]
+};
+
+function readHeader(rd, layout, errors) {
+  const header = {};
+  for (let i = 0; i < layout.length; i++) {
+    const f = layout[i];
+    header[f.key] = (f.size === 2)
+      ? rd.u16(f.offset, 'header.' + f.key)
+      : rd.u8(f.offset, 'header.' + f.key);
+  }
+  return header;
+}
+
+function checkHeader(rd, expectedVariant, errors) {
+  const magic = String.fromCharCode(
+    rd.u8(0, 'magic[0]'), rd.u8(1, 'magic[1]'), rd.u8(2, 'magic[2]'));
+  const variant = rd.u8(3, 'variant');
+  if (magic !== TH3_MAGIC) {
+    errors.push('Bad magic "' + magic + '" (expected "' + TH3_MAGIC + '")');
+  }
+  if (variant !== expectedVariant) {
+    errors.push('Variant byte 0x' + hexByte(variant) +
+      ' does not match this parser (expected 0x' + hexByte(expectedVariant) + ')');
+  }
+  return { magic: magic, variant: variant };
+}
+
+/* Tempo / orders / directory have the same layout in every variant; only
+ * headerSize and rowSize differ. Returns the shared base plus section offsets. */
+function buildBase(rd, headerSize, rowSize, header, errors) {
+  const tempoOff = headerSize;
+  const tempo = [];
+  for (let i = 0; i < header.tempoEventCount; i++) {
+    const b = tempoOff + i * 4;
+    tempo.push({
+      row: rd.u16(b, 'tempo[' + i + '].row'),
+      samplesPerRow: rd.u16(b + 2, 'tempo[' + i + '].samplesPerRow')
+    });
+  }
+
+  const orderOff = tempoOff + header.tempoEventCount * 4;
+  const orders = [];
+  for (let i = 0; i < header.orderCount; i++) {
+    const b = orderOff + i * 4;
+    orders.push({
+      patId0: rd.u8(b, 'orders[' + i + '].patId0'),
+      patId1: rd.u8(b + 1, 'orders[' + i + '].patId1'),
+      patId2: rd.u8(b + 2, 'orders[' + i + '].patId2'),
+      rowRemain: rd.u8(b + 3, 'orders[' + i + '].rowRemain')
+    });
+  }
+
+  const dirOff = orderOff + header.orderCount * 4;
+  const counts = [header.patCount0, header.patCount1, header.patCount2];
+  const dirCount = counts[0] + counts[1] + counts[2];
+  const patternDataBase = dirOff + dirCount * 3;
+
+  const directory = [[], [], []];
+  let totalPatSize = 0;
+  let cursor = dirOff;
+  for (let ch = 0; ch < 3; ch++) {
+    for (let i = 0; i < counts[ch]; i++) {
+      const offset = rd.u16(cursor, 'directory[' + ch + '][' + i + '].offset');
+      const length = rd.u8(cursor + 2, 'directory[' + ch + '][' + i + '].length');
+      directory[ch].push({ offset: offset, length: length });
+      totalPatSize += length * rowSize;
+      cursor += 3;
+    }
+  }
+
+  /* The exporters lay patterns out contiguously right after the directory;
+   * a mismatch means the file is structurally inconsistent. */
+  let expected = patternDataBase;
+  for (let ch = 0; ch < 3; ch++) {
+    for (let i = 0; i < directory[ch].length; i++) {
+      const e = directory[ch][i];
+      if (e.offset !== expected) {
+        errors.push('Directory[' + ch + '][' + i + '] points to ' + e.offset +
+          ', expected contiguous offset ' + expected);
+      }
+      expected += e.length * rowSize;
+    }
+  }
+
+  return {
+    tempoOff: tempoOff,
+    tempo: tempo,
+    orderOff: orderOff,
+    orders: orders,
+    dirOff: dirOff,
+    counts: counts,
+    dirCount: dirCount,
+    patternDataBase: patternDataBase,
+    directory: directory,
+    totalPatSize: totalPatSize
+  };
+}
+
+/* Decode pattern records. The directory's second field is the *physical*
+ * record count (see oliv3_relocChannel: totalPatSize += physicalLength * 4),
+ * so read exactly that many records. The last byte of each record is the
+ * run-length repeat count; repeat=0 would hang the player's RLE loop. */
+function decodePatterns(rd, directory, counts, rowSize, variant, errors) {
+  const patternData = [[], [], []];
+
+  for (let ch = 0; ch < 3; ch++) {
+    for (let i = 0; i < counts[ch]; i++) {
+      const entry = directory[ch][i];
+      const records = [];
+      let totalRows = 0;
+
+      for (let r = 0; r < entry.length; r++) {
+        const p = entry.offset + r * rowSize;
+        if (p + rowSize > rd.size) {
+          errors.push('Pattern[' + ch + '][' + i + '] runs past the end of the file');
+          break;
+        }
+
+        let rec;
+        if (rowSize === 2) {
+          rec = {
+            note: rd.u8(p, 'pattern[' + ch + '][' + i + '].note'),
+            repeat: rd.u8(p + 1, 'pattern[' + ch + '][' + i + '].repeat')
+          };
+        } else if (variant === 0x04 && ch === 2) {
+          const ins = rd.u8(p + 1, 'pattern[' + ch + '][' + i + '].sample');
+          rec = {
+            note: rd.u8(p, 'pattern[' + ch + '][' + i + '].note'),
+            insOrSample: ins & 0x7F,
+            wavetableMode: (ins & 0x80) !== 0,
+            volume: rd.u8(p + 2, 'pattern[' + ch + '][' + i + '].volume'),
+            repeat: rd.u8(p + 3, 'pattern[' + ch + '][' + i + '].repeat')
+          };
+        } else {
+          rec = {
+            note: rd.u8(p, 'pattern[' + ch + '][' + i + '].note'),
+            instrument: rd.u8(p + 1, 'pattern[' + ch + '][' + i + '].instrument'),
+            volume: rd.u8(p + 2, 'pattern[' + ch + '][' + i + '].volume'),
+            repeat: rd.u8(p + 3, 'pattern[' + ch + '][' + i + '].repeat')
+          };
+        }
+
+        if (rec.repeat === 0) {
+          errors.push('Pattern[' + ch + '][' + i + '] record ' + r +
+            ' has repeat=0 (the player would never advance)');
+        }
+        totalRows += rec.repeat;
+        records.push(rec);
+      }
+
+      patternData[ch].push({
+        index: i,
+        offset: entry.offset,
+        length: entry.length,
+        totalRows: totalRows,
+        records: records
+      });
+    }
+  }
+
+  return patternData;
+}
+
+function parseV03(data) {
+  const bytes = asBytes(data);
+  const errors = [];
+  const rd = makeReader(bytes, errors);
+  const ident = checkHeader(rd, 0x03, errors);
+  const header = readHeader(rd, HEADER_LAYOUTS[3], errors);
+  const base = buildBase(rd, 14, 4, header, errors);
+  const patternData = decodePatterns(rd, base.directory, base.counts, 4, 0x03, errors);
+
+  const waveOff = base.patternDataBase + base.totalPatSize;
+  const wavetables = [];
+  for (let i = 0; i < header.I; i++) {
+    wavetables.push(Array.from(rd.slice(waveOff + i * 256, 256, 'wavetable[' + i + ']')));
+  }
+
+  const freqOff = waveOff + header.I * 256;
+  const freqTable = [];
+  for (let i = 0; i < header.N; i++) {
+    freqTable.push(rd.u16(freqOff + i * 2, 'freqTable[' + i + ']'));
+  }
+
+  const volOff = freqOff + header.N * 2;
+  const volTable = [];
+  for (let i = 0; i < header.V; i++) {
+    volTable.push(Array.from(rd.slice(volOff + i * 22, 22, 'volTable[' + i + ']')));
+  }
+
+  const expectedSize = volOff + header.V * 22;
+  const actualSize = bytes.byteLength;
+  if (expectedSize !== actualSize) {
+    errors.push('Size mismatch: header counts imply ' + expectedSize +
+      ' bytes, file is ' + actualSize + ' bytes');
+  }
+
+  const sections = [
+    { name: 'header', start: 0, end: 14 },
+    { name: 'tempo', start: base.tempoOff, end: base.orderOff },
+    { name: 'orders', start: base.orderOff, end: base.dirOff },
+    { name: 'directory', start: base.dirOff, end: base.patternDataBase },
+    { name: 'patternData', start: base.patternDataBase, end: waveOff },
+    { name: 'wavetables', start: waveOff, end: freqOff },
+    { name: 'freqTable', start: freqOff, end: volOff },
+    { name: 'volTable', start: volOff, end: expectedSize }
+  ];
+
+  return {
+    variant: ident.variant,
+    magic: ident.magic,
+    header: header,
+    tempo: base.tempo,
+    orders: base.orders,
+    directory: base.directory,
+    patternData: patternData,
+    wavetables: wavetables,
+    freqTable: freqTable,
+    volTable: volTable,
+    expectedSize: expectedSize,
+    actualSize: actualSize,
+    errors: errors,
+    sections: sections
+  };
+}
+
+function parseV04(data) {
+  const bytes = asBytes(data);
+  const errors = [];
+  const rd = makeReader(bytes, errors);
+  const ident = checkHeader(rd, 0x04, errors);
+  const header = readHeader(rd, HEADER_LAYOUTS[4], errors);
+  const base = buildBase(rd, 15, 4, header, errors);
+  const patternData = decodePatterns(rd, base.directory, base.counts, 4, 0x04, errors);
+
+  const waveOff = base.patternDataBase + base.totalPatSize;
+  const wavetables = [];
+  for (let i = 0; i < header.I; i++) {
+    wavetables.push(Array.from(rd.slice(waveOff + i * 256, 256, 'wavetable[' + i + ']')));
+  }
+
+  const freqOff = waveOff + header.I * 256;
+  const freqTable = [];
+  for (let i = 0; i < header.N; i++) {
+    freqTable.push(rd.u16(freqOff + i * 2, 'freqTable[' + i + ']'));
+  }
+
+  /* PCM increment is stored as two big-endian words, low word first. */
+  const pcmFreqOff = freqOff + header.N * 2;
+  const pcmFreqTable = [];
+  for (let i = 0; i < header.N; i++) {
+    pcmFreqTable.push(rd.u32FromWords(pcmFreqOff + i * 4, 'pcmFreqTable[' + i + ']'));
+  }
+
+  const volOff = pcmFreqOff + header.N * 4;
+  const volTable = [];
+  for (let i = 0; i < header.V; i++) {
+    volTable.push(Array.from(rd.slice(volOff + i * 22, 22, 'volTable[' + i + ']')));
+  }
+
+  /* Sample directory offsets are relative to the sample-data block. */
+  const sampleDirOff = volOff + header.V * 22;
+  const sampleDir = [];
+  for (let i = 0; i < header.S; i++) {
+    const b = sampleDirOff + i * 6;
+    sampleDir.push({
+      offset: rd.u16(b, 'sampleDir[' + i + '].offset'),
+      length: rd.u16(b + 2, 'sampleDir[' + i + '].length'),
+      loopStart: rd.u16(b + 4, 'sampleDir[' + i + '].loopStart')
+    });
+  }
+
+  const sampleDataOff = sampleDirOff + header.S * 6;
+  let sampleDataSize = 0;
+  for (let i = 0; i < sampleDir.length; i++) {
+    const s = sampleDir[i];
+    s.dataOffset = sampleDataOff + s.offset;
+    s.bytes = Array.from(rd.slice(s.dataOffset, s.length, 'sample[' + i + ']'));
+    if (s.offset + s.length > sampleDataSize) sampleDataSize = s.offset + s.length;
+    /* 0xFFFF is the "no loop" sentinel. */
+    if (s.loopStart !== 0xFFFF && s.loopStart > s.length) {
+      errors.push('Sample[' + i + '] loopStart ' + s.loopStart +
+        ' is beyond its length ' + s.length);
+    }
+  }
+  const sampleData = Array.from(rd.slice(sampleDataOff, sampleDataSize, 'sampleData'));
+
+  const expectedSize = sampleDataOff + sampleDataSize;
+  const actualSize = bytes.byteLength;
+  if (expectedSize !== actualSize) {
+    errors.push('Size mismatch: header counts imply ' + expectedSize +
+      ' bytes, file is ' + actualSize + ' bytes');
+  }
+
+  const sections = [
+    { name: 'header', start: 0, end: 15 },
+    { name: 'tempo', start: base.tempoOff, end: base.orderOff },
+    { name: 'orders', start: base.orderOff, end: base.dirOff },
+    { name: 'directory', start: base.dirOff, end: base.patternDataBase },
+    { name: 'patternData', start: base.patternDataBase, end: waveOff },
+    { name: 'wavetables', start: waveOff, end: freqOff },
+    { name: 'freqTable', start: freqOff, end: pcmFreqOff },
+    { name: 'pcmFreqTable', start: pcmFreqOff, end: volOff },
+    { name: 'volTable', start: volOff, end: sampleDirOff },
+    { name: 'sampleDir', start: sampleDirOff, end: sampleDataOff },
+    { name: 'sampleData', start: sampleDataOff, end: expectedSize }
+  ];
+
+  return {
+    variant: ident.variant,
+    magic: ident.magic,
+    header: header,
+    tempo: base.tempo,
+    orders: base.orders,
+    directory: base.directory,
+    patternData: patternData,
+    wavetables: wavetables,
+    freqTable: freqTable,
+    pcmFreqTable: pcmFreqTable,
+    volTable: volTable,
+    sampleDir: sampleDir,
+    sampleData: sampleData,
+    expectedSize: expectedSize,
+    actualSize: actualSize,
+    errors: errors,
+    sections: sections
+  };
+}
+
+function parseV05(data) {
+  const bytes = asBytes(data);
+  const errors = [];
+  const rd = makeReader(bytes, errors);
+  const ident = checkHeader(rd, 0x05, errors);
+  const header = readHeader(rd, HEADER_LAYOUTS[5], errors);
+  const base = buildBase(rd, 12, 2, header, errors);
+  const patternData = decodePatterns(rd, base.directory, base.counts, 2, 0x05, errors);
+
+  /* This variant always carries exactly three wavetables. */
+  const waveOff = base.patternDataBase + base.totalPatSize;
+  const wavetables = [];
+  for (let i = 0; i < 3; i++) {
+    wavetables.push(Array.from(rd.slice(waveOff + i * 256, 256, 'wavetable[' + i + ']')));
+  }
+
+  const freqOff = waveOff + 3 * 256;
+  const freqTable = [];
+  for (let i = 0; i < header.N; i++) {
+    freqTable.push(rd.u16(freqOff + i * 2, 'freqTable[' + i + ']'));
+  }
+
+  const expectedSize = freqOff + header.N * 2;
+  const actualSize = bytes.byteLength;
+  if (expectedSize !== actualSize) {
+    errors.push('Size mismatch: header counts imply ' + expectedSize +
+      ' bytes, file is ' + actualSize + ' bytes');
+  }
+
+  const sections = [
+    { name: 'header', start: 0, end: 12 },
+    { name: 'tempo', start: base.tempoOff, end: base.orderOff },
+    { name: 'orders', start: base.orderOff, end: base.dirOff },
+    { name: 'directory', start: base.dirOff, end: base.patternDataBase },
+    { name: 'patternData', start: base.patternDataBase, end: waveOff },
+    { name: 'wavetables', start: waveOff, end: freqOff },
+    { name: 'freqTable', start: freqOff, end: expectedSize }
+  ];
+
+  return {
+    variant: ident.variant,
+    magic: ident.magic,
+    header: header,
+    tempo: base.tempo,
+    orders: base.orders,
+    directory: base.directory,
+    patternData: patternData,
+    wavetables: wavetables,
+    freqTable: freqTable,
+    expectedSize: expectedSize,
+    actualSize: actualSize,
+    errors: errors,
+    sections: sections
+  };
+}
+
+function emptyResult(bytes, ident, message) {
+  return {
+    variant: ident.variant,
+    magic: ident.magic,
+    header: null,
+    tempo: [],
+    orders: [],
+    directory: [[], [], []],
+    patternData: [[], [], []],
+    wavetables: [],
+    freqTable: [],
+    expectedSize: null,
+    actualSize: bytes.byteLength,
+    errors: [message],
+    sections: [],
+    knownVariants: [0x03, 0x04, 0x05]
+  };
+}
+
+/* Detect the variant byte and dispatch. Never throws: malformed input comes
+ * back with a non-empty `errors` array so the UI can show a red banner. */
+function parseBin(data) {
+  const bytes = asBytes(data);
+  const ident = detectVariant(bytes);
+
+  if (bytes.length < 4) {
+    return emptyResult(bytes, ident, 'File is too short (' + bytes.byteLength +
+      ' byte(s)) to contain a TH3 header');
+  }
+  if (ident.magic !== TH3_MAGIC) {
+    return emptyResult(bytes, ident, 'Not a TH3 file: magic is "' + ident.magic +
+      '" (expected "' + TH3_MAGIC + '")');
+  }
+
+  if (ident.variant === 0x03) return parseV03(bytes);
+  if (ident.variant === 0x04) return parseV04(bytes);
+  if (ident.variant === 0x05) return parseV05(bytes);
+
+  return emptyResult(bytes, ident, 'Unknown variant ID 0x' + hexByte(ident.variant) +
+    ' (known variants: 0x03, 0x04, 0x05)');
+}
+
+/* Node test hook. In a browser `module` is undefined and this is skipped. */
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    parseV03: parseV03,
+    parseV04: parseV04,
+    parseV05: parseV05,
+    parseBin: parseBin,
+    detectVariant: detectVariant,
+    HEADER_LAYOUTS: HEADER_LAYOUTS
+  };
+}
+
+
+
+
+
+
+
