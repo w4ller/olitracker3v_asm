@@ -21,11 +21,11 @@
   `tools/` was removed; it previously held `convert_iff8svx.py`,
   `convert_sample.py`, and `th3-inspector.html`.
 
-## Deprecations
+## Deprecations / removals
 
-- **`main_pcm.asm`** — superseded by `main_pcm_loop.asm` (variant `0x04`).
-  It ignores the channel-2 bit-7 wavetable flag and mis-plays
-  wavetable-on-channel-2 songs. Kept for reference only.
+- **`main_pcm.asm`** — **removed** (obsolete). It ignored the channel-2 bit-7
+  wavetable flag and mis-played wavetable-on-channel-2 songs; superseded by
+  `main_pcm_loop.asm`, the sole variant-`0x04` player.
 - **`thomsonBin.cpp`** (furnace) — legacy "SPEC-010 v0.2" exporter: no `TH3`
   magic, no matching player. Kept for historical reference, scheduled for
   removal.
@@ -34,12 +34,12 @@
 
 1. `thomsonBin.cpp` wrote no `TH3` magic — **resolved by deprecation** (do
    not migrate; it has no player).
-2. Two players declared variant `0x04` — **resolved**: `main_pcm.asm` is
-   deprecated and `main_pcm_loop.asm` is the sole `0x04` player.
+2. Two players declared variant `0x04` — **resolved**: `main_pcm.asm` was
+   removed; `main_pcm_loop.asm` is the sole `0x04` player.
 3. `README.md` described the wrong files/header — **fixed** (variant-aware
    mapping + per-variant header layouts).
 4. Sample-directory size mis-documented as 4 bytes — **fixed** in `README.md`
-   and in the `main_pcm.asm`/`main_pcm_loop.asm` comments (6 bytes/entry:
+   and in the `main_pcm_loop.asm` comments (6 bytes/entry:
    `offset, length, loopStart`).
 5. Working-tree inconsistency (deleted players/`.bin`s/`tools/`) — **resolved**;
    the tree is clean and committed.
@@ -49,6 +49,6 @@
 | Variant | Exporter | Player | State |
 |---|---|---|---|
 | v0x03 | `thomsonBin3ch.cpp` | `main.asm` | Working |
-| v0x04 | `thomsonBin2ch1pcm.cpp` | `main_pcm_loop.asm` | Working (`main_pcm.asm` deprecated) |
+| v0x04 | `thomsonBin2ch1pcm.cpp` | `main_pcm_loop.asm` | Working |
 | v0x05 | `thomsonBin3chSimple.cpp` | `main_simple.asm` | Working |
 | legacy | `thomsonBin.cpp` | — | DEPRECATED: no `TH3` magic, no player |

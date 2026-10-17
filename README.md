@@ -19,7 +19,6 @@ Deprecated (kept for reference, do not use for new work):
 
 | File | Role | Superseded by |
 |------|------|---------------|
-| `main_pcm.asm` | 6809 assembly player | `main_pcm_loop.asm` (variant `0x04`) |
 | `thomsonBin.cpp` (Furnace) | legacy exporter | — (legacy "SPEC-010 v0.2", no `TH3` magic, no player) |
 
 ## How it works
@@ -27,8 +26,8 @@ Deprecated (kept for reference, do not use for new work):
 ### The players (6809 assembly)
 
 - Written in 6809 assembly; each player has its own base address (`main.asm`
-  and `main_pcm.asm` at `$3000`, `main_pcm_loop.asm` at `$2100`) with song
-  data appended via `INCLUDEBIN`.
+  at `$3000`, `main_pcm_loop.asm` at `$2100`) with song data appended via
+  `INCLUDEBIN`.
 - Drives the built-in 6-bit DAC through ports `$A7CD` (data) and `$A7CF`
   (control), mixing up to three channels in software.
 - Wavetable channels use a phase accumulator stepping through a 256-byte
@@ -52,8 +51,7 @@ Variant-specific behaviour:
   that plays either a PCM sample buffer (32-bit phase accumulator, up to
   65535 bytes) or a wavetable, selected by bit 7 of the instrument byte. The
   PCM path uses a constant-cycle bounds check that outputs silence once the
-  sample has played through. (`main_pcm.asm` is a deprecated predecessor that
-  ignores the channel-2 wavetable mode.)
+  sample has played through.
 - **`0x05` — `main_simple.asm`:** three wavetable channels, no volume, one
   fixed instrument per channel.
 
@@ -167,8 +165,8 @@ to absolute addresses by the player at startup.
    lwasm --6809 --raw -o player.bin main.asm
    ```
 4. Run on real hardware or in the [DCmoto](http://dcmoto.free.fr/) emulator
-   (MO6 / PC128 mode), jumping to the entry point (`$3000` for `main.asm` /
-   `main_pcm.asm`, `$2100` for `main_pcm_loop.asm`).
+   (MO6 / PC128 mode), jumping to the entry point (`$3000` for `main.asm`,
+   `$2100` for `main_pcm_loop.asm`).
 
 ## Limitations
 

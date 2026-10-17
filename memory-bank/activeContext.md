@@ -8,9 +8,10 @@
   `olitracker3v_asm/` (players) and `furnace/` (exporters).
 - The `olitracker3v_asm` working tree is **clean**; the earlier mid-refactor
   (deleted players/`.bin`s/`tools/`) is committed.
-- Deprecations applied: `main_pcm.asm` (superseded by `main_pcm_loop.asm`) and
-  `thomsonBin.cpp` (legacy, no `TH3` magic). All three active exporters now
-  write the `TH3` magic + correct variant ID (`0x03`/`0x04`/`0x05`).
+- Deprecations/removals applied: `main_pcm.asm` **removed** (superseded by
+  `main_pcm_loop.asm`) and `thomsonBin.cpp` deprecated (legacy, no `TH3`
+  magic). All three active exporters write the `TH3` magic + correct variant
+  ID (`0x03`/`0x04`/`0x05`).
 
 ## Focus / next steps
 

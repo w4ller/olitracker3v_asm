@@ -32,7 +32,6 @@
 |---|---|---|---|---|
 | `main.asm` (v0x03) | `$3000` | `$4000` | `$6000` | `barbarianintro0.6.bin` |
 | `main_banked.asm` (v0x03) | `$3000` | `$4000` | `$6000` (bank 6) | *(commented out)* |
-| `main_pcm.asm` (v0x04) | `$3000` | `$4000` | `$6000` | `prova3chwavetable.bin` |
 | `main_pcm_loop.asm` (v0x04) | `$2100` | `$3000` | `$3100` | `bettyslament2.2.bin` |
 | `main_simple.asm` (v0x05) | `$3000` | `$4000` | `$6000` | `thurrican3vsimple.bin` |
 
@@ -50,7 +49,7 @@ measured cycle constants:
 - **v0x05** (`thomsonBin3chSimple.cpp`): `C_LOOP = 105`, `OVERHEAD = 300`,
   `TEMPO_COMP = 0.79`, uses `round()`.
 
-The players mirror the calibration with explicit padding: `main_pcm.asm`
+The players mirror the calibration with explicit padding: `main_pcm_loop.asm`
 inserts ~40 raw cycles ("Padding ... C_LOOP = 200"), while `main_simple.asm`
 documents a raw ~135-cycle iteration without volume.
 

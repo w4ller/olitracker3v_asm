@@ -9,7 +9,7 @@ position. All multi-byte values are **big-endian**.
 | Variant ID | Exporter (furnace) | Class | Player (asm) | Header | Record | Summary |
 |---|---|---|---|---|---|---|
 | `0x03` | `thomsonBin3ch.cpp` | `DivExportThomson3Ch` | `main.asm` | 14 B | 4 B | 3 wavetable ch + volumes + instruments |
-| `0x04` | `thomsonBin2ch1pcm.cpp` | `DivExportThomson2ch1pcm` | `main_pcm_loop.asm` (`main_pcm.asm` deprecated) | 15 B | 4 B | 2 wavetable + 1 PCM(loop)/wave ch |
+| `0x04` | `thomsonBin2ch1pcm.cpp` | `DivExportThomson2ch1pcm` | `main_pcm_loop.asm` | 15 B | 4 B | 2 wavetable + 1 PCM(loop)/wave ch |
 | `0x05` | `thomsonBin3chSimple.cpp` | `DivExportThomson3chSimple` | `main_simple.asm` | 12 B | 2 B | 3 wavetable, no volume, fixed instrument |
 | *(none)* | `thomsonBin.cpp` | `DivExportThomson` | *(none)* | 10 B | 5 B | **DEPRECATED — writes NO TH3 magic** |
 
