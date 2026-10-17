@@ -13,13 +13,21 @@
 - Common exporter code factored into `thomson/thomsonCommon.{cpp,h}`.
 - Run-length pattern compression, pattern dedup, tempo events, order/break
   handling, and automatic song loop are implemented.
+- **`tools/inspector/`** — dependency-free single-page `.bin` inspector
+  (`index.html` + `manifest.js` + `parser.js` + `style.css`). Classic scripts
+  (no ES modules) so it works over `file://`; per-variant parsers
+  (`parseV03`/`parseV04`/`parseV05`), drag & drop, header/directory/pattern
+  views, wavetable & sample canvases, and a section-highlighted hex dump.
+  Synthetic fixtures: `tools/inspector/testdata/sample-v0{3,4,5}.bin`
+  (329 / 360 / 809 bytes).
 - Build tooling wired in `.vscode/tasks.json` (`asm6809`).
 
 ## What is missing
 
-- **`tools/validate_bin.py`** — the bin → player router/validator. The old
-  `tools/` was removed; it previously held `convert_iff8svx.py`,
-  `convert_sample.py`, and `th3-inspector.html`.
+- **`tools/validate_bin.py`** — the bin → player router/validator. Still
+  missing (the inspector only reports structure; it does not select a player).
+  The old `tools/` previously held `convert_iff8svx.py`, `convert_sample.py`,
+  and `th3-inspector.html`; the inspector now lives at `tools/inspector/`.
 
 ## Deprecations / removals
 

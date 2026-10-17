@@ -12,6 +12,10 @@
   `main_pcm_loop.asm`) and `thomsonBin.cpp` deprecated (legacy, no `TH3`
   magic). All three active exporters write the `TH3` magic + correct variant
   ID (`0x03`/`0x04`/`0x05`).
+- **`tools/inspector/`** exists: single-page, dependency-free `.bin` inspector
+  with drag & drop, per-variant parsing, structure validation and section
+  views. Fixtures in `tools/inspector/testdata/`; parser is also `require()`-able
+  from Node for tests.
 
 ## Focus / next steps
 
@@ -20,6 +24,9 @@
      magic), then report which player (`main*.asm`) the file belongs to.
    - Since players do not validate at runtime, this tool is the source of truth
      for `.bin` → player matching.
+2. When adding an experimental variant, extend `MANIFEST` in
+   `tools/inspector/manifest.js` and add a parser in `parser.js` alongside the
+   existing `parseV03`/`04`/`05`.
 
 ## Active decisions / constraints
 
