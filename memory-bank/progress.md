@@ -51,6 +51,16 @@
    `offset, length, loopStart`).
 5. Working-tree inconsistency (deleted players/`.bin`s/`tools/`) — **resolved**;
    the tree is clean and committed.
+6. **Inspector false positive on real files** — `tools/inspector/parser.js`
+   flagged every `repeat = 0` pattern record as "the player would never
+   advance". That was backwards: in `oliv3_NextRow`, `repeatCnt == 0` means
+   "read the next record now", so `repeat = 0` is the **normal one-row case**
+   and a record spans `repeat + 1` rows (`repeat = N` holds the note for N
+   extra rows). The bogus error was removed, `totalRows` now uses
+   `repeat + 1`, and each pattern reports `avgRepeat` / `maxRepeat` as
+   information only. No warning is emitted for large repeats: a sustained
+   note with `repeat = 255` is valid, and the directory stores no
+   per-pattern row target to compare against.
 
 ## Status summary
 

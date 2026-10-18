@@ -426,7 +426,9 @@
         caption.style.margin = '10px 0 4px';
         caption.textContent = 'Pattern ' + p.index + ' · offset ' + p.offset +
           ' (0x' + p.offset.toString(16).toUpperCase() + ') · ' + p.length +
-          ' record(s) · ' + p.totalRows + ' row(s) after RLE';
+          ' record(s) · avg repeat ' + p.avgRepeat.toFixed(1) +
+          ' · max repeat ' + p.maxRepeat +
+          ' · ' + p.totalRows + ' row(s) when played';
         wrap.appendChild(caption);
 
         if (!p.records.length) {

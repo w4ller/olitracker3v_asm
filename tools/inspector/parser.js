@@ -203,8 +203,15 @@ function buildBase(rd, headerSize, rowSize, header, errors) {
 
 /* Decode pattern records. The directory's second field is the *physical*
  * record count (see oliv3_relocChannel: totalPatSize += physicalLength * 4),
- * so read exactly that many records. The last byte of each record is the
- * run-length repeat count; repeat=0 would hang the player's RLE loop. */
+ * so read exactly that many records.
+ *
+ * The last byte of a record is an RLE *hold* count, not a duration. In
+ * oliv3_NextRow the player does: if repeatCnt != 0 -> DEC repeatCnt and skip
+ * the read; if repeatCnt == 0 -> read the next record and copy its last byte
+ * into repeatCnt. A record therefore spans repeat + 1 rows, and repeat = 0
+ * (the normal case) simply means "one row, read the next record next row".
+ * Large repeats are legal as well (a sustained note), so they are reported as
+ * avgRepeat / maxRepeat and never treated as an error. */
 function decodePatterns(rd, directory, counts, rowSize, variant, errors) {
   const patternData = [[], [], []];
 
@@ -213,6 +220,8 @@ function decodePatterns(rd, directory, counts, rowSize, variant, errors) {
       const entry = directory[ch][i];
       const records = [];
       let totalRows = 0;
+      let repeatSum = 0;
+      let maxRepeat = 0;
 
       for (let r = 0; r < entry.length; r++) {
         const p = entry.offset + r * rowSize;
@@ -245,11 +254,11 @@ function decodePatterns(rd, directory, counts, rowSize, variant, errors) {
           };
         }
 
-        if (rec.repeat === 0) {
-          errors.push('Pattern[' + ch + '][' + i + '] record ' + r +
-            ' has repeat=0 (the player would never advance)');
-        }
-        totalRows += rec.repeat;
+        // repeat = additional rows to hold, so the record spans repeat + 1
+        // rows. repeat = 0 is the normal one-row case (see oliv3_NextRow).
+        totalRows += rec.repeat + 1;
+        repeatSum += rec.repeat;
+        if (rec.repeat > maxRepeat) maxRepeat = rec.repeat;
         records.push(rec);
       }
 
@@ -258,6 +267,8 @@ function decodePatterns(rd, directory, counts, rowSize, variant, errors) {
         offset: entry.offset,
         length: entry.length,
         totalRows: totalRows,
+        avgRepeat: records.length ? Math.round((repeatSum / records.length) * 10) / 10 : 0,
+        maxRepeat: maxRepeat,
         records: records
       });
     }
