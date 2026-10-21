@@ -9,6 +9,9 @@ DAC_DATA        EQU     $A7CD
 HEADER_SIZE     EQU     15
 ROW_SIZE        EQU     4
 
+TICKS_PER_ROW   EQU     6
+FX_TEST_VALUE   EQU     $01         ; 0 = no effects (baseline), nonzero = fake effect on all 3 channels
+
 
 ; ---------------------------------------------------------------------------
 ; START
@@ -268,14 +271,26 @@ oliv3_wavesDone:
 ; ---------------------------------------------------------------------------
 ; 9. Load first row
 ; ---------------------------------------------------------------------------
-              JSR     oliv3_NextRow
+        LDA     #FX_TEST_VALUE
+        STA     <oliv3_fx
+        STA     <oliv3_fx+1
+        STA     <oliv3_fx+2
+        CLR     <oliv3_fxCount
+        CLR     <oliv3_fxCount+1
+
+        JSR     oliv3_NextRow
+        CLR     <oliv3_tick
+        JSR     oliv3_ComputeTicks
+        JSR     oliv3_ProcessTick       ; tick 0 of the first row
+        LDD     <oliv3_tickLen
+        STD     <oliv3_curTickLen
         JMP     oliv3_dispatch
 
 ; ---------------------------------------------------------------------------
 ; dispatch: sceglie il MainLoop in base alla modalita' del canale 2
 ; ---------------------------------------------------------------------------
 oliv3_dispatch:
-        LDU     <oliv3_samplesPerRow
+        LDU     <oliv3_curTickLen
         TST     <oliv3_ch2Mode
         LBNE    oliv3_MainLoopWave
         JMP     oliv3_MainLoop
@@ -413,12 +428,8 @@ oliv3_ch2Merge:
         CMPU    #0
         BNE     oliv3_MainLoop
 
-
-        ; ---- End of row ----
-        JSR     oliv3_NextRow
-
-        LDA     <oliv3_songFinished
-        BEQ     oliv3_noSongRestart
+        JSR     oliv3_TickBoundary
+        JMP     oliv3_dispatch
 
         CLR     <oliv3_songFinished
         JSR     oliv3_ResetTempo
@@ -497,20 +508,116 @@ oliv3_MainLoopWave:
         LDA     A,X
         ADDA    <oliv3_sum
         STA     DAC_DATA
-
+        
         LEAU    -1,U
         CMPU    #0
         BNE     oliv3_MainLoopWave
 
-        ; ---- End of row ----
+        JSR     oliv3_TickBoundary
+        JMP     oliv3_dispatch   
+
+
+
+; ---------------------------------------------------------------------------
+; TickBoundary: called when the current tick has run out of samples.
+; Sets oliv3_curTickLen for the next tick.
+; ---------------------------------------------------------------------------
+oliv3_TickBoundary:
+        INC     <oliv3_tick
+        LDA     <oliv3_tick
+        CMPA    #TICKS_PER_ROW
+        BHS     oliv3_rowEnd
+
+        JSR     oliv3_ProcessTick
+
+        LDA     <oliv3_tick
+        CMPA    #TICKS_PER_ROW-1
+        BEQ     oliv3_lastTick
+        LDD     <oliv3_tickLen
+        STD     <oliv3_curTickLen
+        RTS
+
+oliv3_lastTick:
+        LDD     <oliv3_lastTickLen
+        STD     <oliv3_curTickLen
+        RTS
+
+oliv3_rowEnd:
         JSR     oliv3_NextRow
 
         LDA     <oliv3_songFinished
-        BEQ     oliv3_noSongRestartW
+        BEQ     oliv3_rowNoRestart
         CLR     <oliv3_songFinished
         JSR     oliv3_ResetTempo
-oliv3_noSongRestartW:
-        JMP     oliv3_dispatch        
+oliv3_rowNoRestart:
+
+        CLR     <oliv3_tick
+        JSR     oliv3_ComputeTicks
+        JSR     oliv3_ProcessTick       ; tick 0 of the new row
+        LDD     <oliv3_tickLen
+        STD     <oliv3_curTickLen
+        RTS
+
+
+; ---------------------------------------------------------------------------
+; ComputeTicks: tickLen = samplesPerRow / 6 (min 1)
+;               lastTickLen = tickLen + remainder
+; ---------------------------------------------------------------------------
+oliv3_ComputeTicks:
+        LDD     <oliv3_samplesPerRow
+        LDX     #0
+oliv3_divLoop:
+        CMPD    #TICKS_PER_ROW
+        BLO     oliv3_divDone
+        SUBD    #TICKS_PER_ROW
+        LEAX    1,X
+        BRA     oliv3_divLoop
+oliv3_divDone:
+        CMPX    #0
+        BNE     oliv3_divNonZero
+        LEAX    1,X                     ; guard: avoid a 65536-sample tick
+oliv3_divNonZero:
+        STX     <oliv3_tickLen
+        ADDD    <oliv3_tickLen          ; D = remainder + tickLen
+        STD     <oliv3_lastTickLen
+        RTS
+
+
+; ---------------------------------------------------------------------------
+; ProcessTick: for each channel, read the effect byte; if nonzero, apply it.
+; Preserves U (sample counter).
+; ---------------------------------------------------------------------------
+oliv3_ProcessTick:
+        LDX     #oliv3_fx
+        LDB     #3
+oliv3_fxLoop:
+        LDA     ,X+
+        BEQ     oliv3_fxNone
+        PSHS    B,X
+        JSR     oliv3_ApplyFx
+        PULS    B,X
+oliv3_fxNone:
+        DECB
+        BNE     oliv3_fxLoop
+        RTS
+
+; A = effect byte (low 2 bits select the handler)
+oliv3_ApplyFx:
+        ANDA    #$03
+        LSLA
+        LDX     #oliv3_fxTable
+        JSR     [A,X]
+        RTS
+
+oliv3_fxStub:                           ; fake effect: just count
+        LDD     <oliv3_fxCount
+        ADDD    #1
+        STD     <oliv3_fxCount
+        RTS
+
+oliv3_fxTable:
+        FDB     oliv3_fxStub,oliv3_fxStub,oliv3_fxStub,oliv3_fxStub 
+
 
 ; ---------------------------------------------------------------------------
 ; relocChannel
@@ -1183,12 +1290,19 @@ oliv3_tempVol2:        RMB 1
 oliv3_waveTableAddrs:  RMB 32
 oliv3_songFinished:    RMB 1
 
+oliv3_tick:            RMB 1
+oliv3_tickLen:         RMB 2
+oliv3_lastTickLen:     RMB 2
+oliv3_curTickLen:      RMB 2
+oliv3_fx:              RMB 3
+oliv3_fxCount:         RMB 2
+
 
 ; ---------------------------------------------------------------------------
 ; Data
 ; ---------------------------------------------------------------------------
         ORG     $3100
 SONGDATA:
-        INCLUDEBIN "bettyslament2.2.bin"
+        INCLUDEBIN "thurrican3vpcm.bin"
 
         END     oliv3_START
