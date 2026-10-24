@@ -15,7 +15,7 @@
 <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose a .bin file">
   <div class="dz-icon">⬇</div>
   <p><strong>Drop a .bin file anywhere</strong> or click to browse</p>
-  <p class="hint">Expected: "TH3" magic + variant 0x03 / 0x04 / 0x05</p>
+  <p class="hint">Expected: "TH3" magic + variant 0x03 / 0x04 / 0x05 / 0x06</p>
 </div>
 <input id="fileinput" type="file" accept=".bin,application/octet-stream" hidden>
 
@@ -24,13 +24,15 @@
     <span id="variant-badge" class="badge">0x??</span>
     <div class="summary-text">
       <div id="variant-desc" class="desc"></div>
-      <div class="meta">Player: <code id="variant-player"></code> · Exporter: <code id="variant-exporter"></code></div>
+      <div class="meta">Player: <code id="variant-player"></code> · Exporter: <code id="variant-exporter"></code><span id="variant-status" class="status" hidden></span></div>
     </div>
     <div id="size-info" class="size-info"></div>
     <button id="reset-btn" class="btn" type="button">Load another file</button>
   </section>
 
   <div id="banner" class="banner" hidden></div>
+
+  <section id="effects-panel" class="panel effects-panel" hidden></section>
 
   <section class="panel">
     <h2>Header</h2>
@@ -108,7 +110,9 @@
       cells.forEach(function (c) {
         var td;
         if (c && typeof c === 'object' && c.nodeType) td = el('td');
-        else td = el('td', c && c.num ? 'num' : (c && c.dim ? 'num dim' : ''), c && c.text !== undefined ? c.text : c);
+        else td = el('td', c && (c.num || c.dim)
+          ? 'num' + (c.dim ? ' dim' : '')
+          : '', c && c.text !== undefined ? c.text : c);
         if (c && typeof c === 'object' && c.nodeType) td.appendChild(c);
         r.appendChild(td);
       });
@@ -192,7 +196,7 @@
     }
     var meta = MANIFEST.variants[ident.variant];
     if (!meta) {
-      fatal('Unknown variant ID 0x' + hex2(ident.variant) + '. Known variants: 0x03, 0x04, 0x05.', ident);
+      fatal('Unknown variant ID 0x' + hex2(ident.variant) + '. Known variants: 0x03, 0x04, 0x05, 0x06.', ident);
       return;
     }
 
@@ -200,6 +204,7 @@
     state.result = result;
     renderSummary(result, meta);
     renderBanner(result);
+    renderEffects(result);
     renderHeaderTable(result);
     renderTabs(result);
     resetHex();
@@ -214,12 +219,15 @@
     $('variant-desc').textContent = 'File could not be inspected';
     $('variant-player').textContent = '—';
     $('variant-exporter').textContent = '—';
+    $('variant-status').hidden = true;
 
     var b = $('banner');
     b.hidden = false;
     b.className = 'banner error';
     b.innerHTML = '<strong>Cannot inspect this file</strong><div>' + esc(message) + '</div>';
 
+    $('effects-panel').hidden = true;
+    $('effects-panel').innerHTML = '';
     $('header-table').innerHTML = '';
     $('tabs').innerHTML = '';
     $('tab-content').innerHTML = '';
@@ -233,22 +241,95 @@
     $('variant-desc').textContent = meta.description;
     $('variant-player').textContent = meta.player;
     $('variant-exporter').textContent = meta.exporter;
+    var status = $('variant-status');
+    if (meta.status) {
+      status.textContent = meta.status;
+      status.className = 'status ' + meta.status;
+      status.hidden = false;
+    } else {
+      status.textContent = '';
+      status.className = 'status';
+      status.hidden = true;
+    }
   }
 
   function renderBanner(result) {
     var b = $('banner');
     b.hidden = false;
+    var warnings = result.warnings || [];
+
     if (result.errors.length) {
       b.className = 'banner error';
       var html = '<strong>Structure error' + (result.errors.length > 1 ? 's' : '') +
         ' (' + result.errors.length + ')</strong><ul>';
       result.errors.forEach(function (e) { html += '<li>' + esc(e) + '</li>'; });
-      b.innerHTML = html + '</ul>';
+      html += '</ul>';
+      if (warnings.length) {
+        html += '<div class="warn-title">Warning' + (warnings.length > 1 ? 's' : '') +
+          ' (' + warnings.length + ')</div><ul class="warn-list">';
+        warnings.forEach(function (w) { html += '<li>' + esc(w) + '</li>'; });
+        html += '</ul>';
+      }
+      b.innerHTML = html;
+      return;
+    }
+
+    var ok = '<strong>Structure OK</strong> — expected ' + result.expectedSize +
+      ' bytes, file has ' + result.actualSize + ' bytes.';
+    if (warnings.length) {
+      b.className = 'banner ok has-warn';
+      var whtml = ok + '<div class="warn-title">Warning' + (warnings.length > 1 ? 's' : '') +
+        ' (' + warnings.length + ')</div><ul class="warn-list">';
+      warnings.forEach(function (w) { whtml += '<li>' + esc(w) + '</li>'; });
+      b.innerHTML = whtml + '</ul>';
       return;
     }
     b.className = 'banner ok';
-    b.innerHTML = '<strong>Structure OK</strong> — expected ' + result.expectedSize +
-      ' bytes, file has ' + result.actualSize + ' bytes.';
+    b.innerHTML = ok;
+  }
+
+  /* v0x06 only: row-weighted effect usage per channel plus the ch2 caveat. */
+  function renderEffects(result) {
+    var panel = $('effects-panel');
+    panel.innerHTML = '';
+    if (!result.effects) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+
+    var fx = result.effects;
+    panel.appendChild(el('h2', '', 'Effects' +
+      (fx.any ? '' : ' (none used)')));
+    panel.appendChild(el('p', 'dim',
+      'Channel 0/1 effects are played; the fx bytes stored on channel 2 are ignored by the player. ' +
+      'Counts are rows as played (a record with repeat N spans N+1 rows).'));
+
+    panel.appendChild(table(
+      [
+        { label: 'Channel', num: true },
+        { label: 'Arpeggio', num: true },
+        { label: 'Slide up', num: true },
+        { label: 'Slide down', num: true },
+        { label: 'Unknown', num: true }
+      ],
+      fx.channels.map(function (c, i) {
+        var ignored = i === 2;
+        return [
+          { num: true, text: i + (ignored ? ' (PCM, ignored)' : '') },
+          { num: true, text: c.arp, dim: ignored && c.arp > 0 },
+          { num: true, text: c.slideUp, dim: ignored && c.slideUp > 0 },
+          { num: true, text: c.slideDown, dim: ignored && c.slideDown > 0 },
+          { num: true, text: c.unknown }
+        ];
+      })
+    ));
+
+    if (fx.ch2HasEffect) {
+      var warn = el('div', 'inline-warn',
+        'Channel 2 carries effects: they are exported but the player ignores them.');
+      panel.appendChild(warn);
+    }
   }
 
   function renderHeaderTable(result) {
@@ -438,7 +519,53 @@
 
         var headers;
         var rows;
-        if (rowSize === 2) {
+        if (v === 0x06) {
+          var pause = result.pauseIndex;
+          if (ch === 2) {
+            headers = [
+              { label: '#', num: true }, { label: 'Note byte', num: true }, { label: 'Mode' },
+              { label: 'Sample / wave', num: true }, { label: 'Volume', num: true },
+              { label: 'FX (ignored)', num: true }, { label: 'Repeat', num: true }
+            ];
+            rows = p.records.map(function (r, i) {
+              var noteText;
+              if (r.note === 0x60) noteText = '0x60 (off)';
+              else if (r.note === 0xFF) noteText = '0xFF (keep)';
+              else noteText = '0x' + hex2(r.note) + ' (' + r.note + ')';
+              return [
+                { num: true, text: i },
+                { num: true, text: noteText },
+                el('span', 'chip', r.wavetableMode ? 'Wavetable' : 'PCM'),
+                { num: true, text: r.insOrSample },
+                { num: true, text: r.volume },
+                r.fx.type === 'none'
+                  ? { num: true, text: '–', dim: true }
+                  : el('span', 'fx dim', r.fx.label + ' · ignored'),
+                { num: true, text: r.repeat }
+              ];
+            });
+          } else {
+            headers = [
+              { label: '#', num: true }, { label: 'Note', num: true },
+              { label: 'Instrument', num: true }, { label: 'Volume', num: true },
+              { label: 'FX', num: true }, { label: 'Repeat', num: true }
+            ];
+            rows = p.records.map(function (r, i) {
+              return [
+                { num: true, text: i },
+                r.note === pause
+                  ? el('span', 'pause', r.note + ' (pause)')
+                  : { num: true, text: r.note },
+                { num: true, text: r.instrument },
+                { num: true, text: r.volume },
+                r.fx.type === 'none'
+                  ? { num: true, text: '–', dim: true }
+                  : el('span', 'fx', r.fx.label),
+                { num: true, text: r.repeat }
+              ];
+            });
+          }
+        } else if (rowSize === 2) {
           headers = [
             { label: '#', num: true }, { label: 'Note', num: true }, { label: 'Repeat', num: true }
           ];
@@ -574,6 +701,11 @@
       wrap.appendChild(el('p', 'dim', 'No frequency entries.'));
       return wrap;
     }
+    if (result.pauseIndex !== undefined) {
+      wrap.appendChild(el('p', 'dim',
+        'Index ' + result.pauseIndex + ' is the pause note (frequency 0); 0..' +
+        (result.pauseIndex - 1) + ' are real notes.'));
+    }
     wrap.appendChild(table(
       [
         { label: 'Note index', num: true },
@@ -581,10 +713,11 @@
         { label: 'Hex', num: true }
       ],
       result.freqTable.map(function (v, i) {
+        var isPause = (result.pauseIndex !== undefined && i === result.pauseIndex);
         return [
-          { num: true, text: i },
-          { num: true, text: v },
-          { num: true, text: '0x' + v.toString(16).toUpperCase().padStart(4, '0') }
+          { num: true, text: isPause ? i + ' (pause)' : i, dim: isPause },
+          { num: true, text: v, dim: isPause },
+          { num: true, text: '0x' + v.toString(16).toUpperCase().padStart(4, '0'), dim: isPause }
         ];
       })
     ));
