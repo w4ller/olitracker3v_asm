@@ -5,7 +5,14 @@
 ;
 ; Differences vs the 0x04 player (main_pcm_loop.asm):
 ;   * 6-byte pattern records (0x04 uses 4-byte records)
-;       offset 0  noteIdx   0..95 = note, 96 = pause (freq 0)
+;       offset 0  noteIdx   wavetable records (ch0, ch1, and ch2 with ins bit 7):
+;                             0..95 = note, 96 = pause (freq 0; ch0/ch1 only,
+;                             on ch2 0x60 is the OFF sentinel),
+;                             0xFE = "keep" (see below).  Ch2 wavetable records
+;                             also accept the legacy 0xFF keep emitted by
+;                             pre-v0x06 exports.
+;                           ch2 PCM-sample records (ins bit 7 clear):
+;                             0xFF = continue, 0x60 = off, 0..95 = note
 ;       offset 1  insIdx    wavetable index (bit 7 = shared table on ch2)
 ;       offset 2  volIdx    volume row index
 ;       offset 3  fxType    0x00 arp, 0x01 slide up, 0x02 slide down
@@ -20,28 +27,68 @@
 ;   * tempo is split in TICKS_PER_ROW = 6 ticks per row; ProcessTick runs
 ;     once per tick, at the tick boundary only (never inside the sample loop,
 ;     so the per-sample loop keeps its constant cycle count).
-;   * effects on channels 0 and 1 only; channel 2 fx bytes are skipped.
+;   * effects on channels 0/1 (both wavetable) and on channel 2 when it is in
+;     WAVETABLE mode.  Channel 2 in PCM-SAMPLE mode keeps the v1 limitation:
+;     its fx bytes are still skipped.  Emitting ch2 effects for sample records
+;     needs a matching exporter change, which is not part of this player.
 ;       fxType 0x00 + fxParam 0xXY -> arpeggio (replaces freq each tick)
 ;       fxType 0x01 + fxParam V   -> freq += V each tick
 ;       fxType 0x02 + fxParam V   -> freq -= V each tick
 ;       anything else             -> no effect
 ;     Slide direction: 0x01 adds fxParam to the 16-bit phase increment and
 ;     0x02 subtracts it (raw linear delta, not a semitone-quantized one).
+;     (0x00, 0x00) means "no effect" too; NextRow rewrites that pair to
+;     fxType 0x03 before storing it, so the arpeggio stage never sees a zero
+;     parameter (see FX_NONE).
+;   * noteIdx keep on a WAVETABLE record (ch0, ch1, ch2 with ins bit 7):
+;     0xFE (and, on channel 2 only, the legacy 0xFF) = "keep": the record
+;       brings no new note.  The frequency is NOT reloaded from the table and
+;       the waveform phase and the arpeggio phase are NOT reset; the record's
+;       fx bytes are still applied, and its volume / instrument bytes are
+;       applied exactly as for a normal record.  tempNote0/1/2w keeps the
+;       current note index, so the arpeggio base of ProcessTick stays valid
+;       (it is never 0xFE or 0xFF).
+;       The exporter emits 0xFE only on rows where a real note (0..95) is
+;       active, so freq/phase/arpPhase always hold valid values when it
+;       appears.  0x06 binaries from older exporters never contain it on
+;       ch0/1, so this stays backward compatible.
+;       On channel 2 a keep is honoured only while ch2Mode = 1 (a wavetable
+;       note is live).  After a PCM-sample record or an OFF the channel has no
+;       valid wavetable state, so a keep is ignored and fxType2w is forced to
+;       FX_NONE instead of operating on stale freq2w / tempNote2w.
+;     arpPhase: a real note record (0..96) resets the arpeggio phase to 0.
+;       With TICKS_PER_ROW = 6 (exactly two 3-stage cycles) every row starts
+;       arpeggiating from the base note, which is equivalent to Furnace's
+;       free-running 3-stage arpeggio cycle.
+;
+; Cycle cost (isochrony): ProcessTick is exactly 311 cycles on EVERY path -
+;   102 for the channel 0 block, 102 for the channel 1 block, 102 for the
+;   channel 2 wavetable block, 5 for the RTS.  The paths do different amounts
+;   of real work, so the cheaper ones are padded with NOPs; the total is
+;   verified mechanically from the asm6809 listing by
+;   tools/check_cycles_fx06.js, which fails unless every path costs 311.
+;   The exporter folds this constant into C_ROW (thomsonBin2ch1pcmFx.cpp).
 ;
 ; Cycle-gap measurement (DCmoto): break on oliv3_TickBoundary and
-;   oliv3_ProcessTick, then measure the gap between the two entry points.
-;   Estimated per-tick cost of ProcessTick (both channels + RTS):
-;       no effect (fxType 0, fxParam 0)  ~ 33 cycles
-;       slide up / slide down            ~ 67 cycles
-;       arpeggio                         ~ 155 cycles (+6 on wrap ticks)
-;   These are estimates only; the real numbers must be sampled in DCmoto.
+;   oliv3_ProcessTick, then confirm the gap is 311 cycles.
 ;
-; Tempo note: the exporter's C_ROW calibration (403 + 24 cycles) was measured
-;   on the 0x04 player, which has no tick machinery at all.  Here each row
-;   pays 6 x (JSR + RTS + ProcessTick) = ~230..990 extra cycles, and NextRow
-;   is ~54 cycles longer (two extra bytes per channel).  On a 120,000-cycle
-;   row (125 BPM) that is roughly +0.1%..+0.8%, so the drift is small but
-;   C_ROW should be re-measured on this player before it is trusted.
+; Tempo note: the 0x04 calibration (C_ROW = 403 + 24) does NOT apply here - it
+;   was measured on a player with no tick machinery.  thomsonBin2ch1pcmFx.cpp
+;   now prices the row from this listing:
+;       6 x 311   ProcessTick, one per tick               exact (isochronous)
+;       5 x  61   ordinary oliv3_TickBoundary, PT excluded exact
+;           77   row-end path, PT excluded                 exact
+;          191   oliv3_NextRow + oliv3_ComputeTicks        placeholder
+;       ------
+;         2439  = C_ROW  (PROVISIONAL)
+;   The 311 terms are guaranteed by the isochrony note above.  C_ROW = 2439 is
+;   provisional because the 191 placeholder was derived for the 209-cycle tick
+;   and NextRow has since grown a wavetable branch for channel 2, so it has not
+;   been revalidated; and ComputeTicks still has a variable cost (it
+;   loops samplesPerRow/6 times, ~18 cycles per 6 samples = ~1.5% of a row at
+;   125 BPM).  The absolute tempo therefore still needs the DCmoto
+;   measurement; the computed value removes the ~1.2% error of the 0x04
+;   constant (427) but leaves the ComputeTicks share unmodelled.
 ; ===========================================================================
 
 ; ---------------------------------------------------------------------------
@@ -54,6 +101,13 @@ HEADER_SIZE     EQU     15
 ROW_SIZE        EQU     6
 
 TICKS_PER_ROW   EQU     6
+
+NOTE_KEEP       EQU     $FE     ; ch0/1 noteIdx: keep note/freq/phase, apply fx
+
+; fxType 0x03 = reserved "no effect".  oliv3_NextRow rewrites an (0x00, 0x00)
+; pair to this value, because fxType 0x00 with fxParam 0x00 would otherwise run
+; the arpeggio stage with a zero offset and snap freq back to the note.
+FX_NONE         EQU     $03
 
 ; ---------------------------------------------------------------------------
 ; START
@@ -308,6 +362,19 @@ oliv3_wavesDone:
                 CLR     <oliv3_ch2Mode
         CLR     <oliv3_phase2w
         CLR     <oliv3_phase2w+1
+
+        ; Channel 2 wavetable fx state: must be explicit BEFORE the first
+        ; oliv3_ProcessTick, so its ch2 block can never act on uninitialised
+        ; state.  fxType2w = FX_NONE makes that block a plain read/restore of
+        ; freq2w until a wavetable note record arms it.
+        CLR     <oliv3_freq2w
+        CLR     <oliv3_freq2w+1
+        CLR     <oliv3_tempNote2w
+        CLR     <oliv3_arpPhase2w
+        CLR     <oliv3_fxParam2w
+        CLR     <oliv3_keepNote2w
+        LDA     #FX_NONE
+        STA     <oliv3_fxType2w
 
 
 ; ---------------------------------------------------------------------------
@@ -622,141 +689,313 @@ oliv3_divNonZero:
 ; ProcessTick
 ; Runs once per tick from oliv3_TickBoundary (never inside the sample loop),
 ; so it cannot disturb the constant per-sample cycle budget.
-; Applies the two-byte effect of channels 0 and 1. Channel 2 ignores fx.
-; Preserves U (sample counter); does not use Y.
+; Applies the two-byte effect of the two wavetable channels (0 and 1) and of
+; channel 2 when it is in wavetable mode.  Channel 2 in PCM-sample mode (and
+; after an OFF) has fxType2w forced to FX_NONE by oliv3_NextRow, so this stage
+; is inert for it.
+; Preserves U (sample counter); X and Y are scratch.
 ;
-;   fxType 0x00 + fxParam 0xXY -> arpeggio: slot = note + (0 | X | Y)
-;                                 and freq = freqTable[slot], saturate 95
+;   fxType 0x00 + fxParam 0xXY -> arpeggio: slot = note + (0 | X | Y),
+;                                 freq = freqTable[slot], saturated at 95
 ;   fxType 0x01 + fxParam V    -> freq += V
 ;   fxType 0x02 + fxParam V    -> freq -= V
 ;   anything else              -> no effect
+;   fxType 0x00 + fxParam 0x00 -> no effect; oliv3_NextRow rewrites that pair
+;                                 to fxType 0x03, so the arpeggio stage is
+;                                 never entered with a zero parameter.
+;
+; ISOCHRONY - do not "optimise" this routine without re-running
+;   tools/check_cycles_fx06.js
+; ---------------------------------------------------------------------------
+; The tick length - and through it the row length - is calibrated in the
+; exporter (thomsonBin2ch1pcmFx.cpp, calcSamplesPerRow) from a CONSTANT
+; ProcessTick cost, so every path through this routine must take exactly the
+; same number of cycles:
+;
+;       channel 0 block      102 cycles
+;       channel 1 block      102 cycles
+;       channel 2 wavetable  102 cycles
+;       oliv3_ptDone (RTS)     5 cycles
+;       ---------------------------------
+;       oliv3_ProcessTick    311 cycles      <- C_PT in the exporter
+;
+; The three effect paths do different amounts of real work (the arpeggio path
+; is ~25 cycles longer than the "no effect" path), so every cheaper path is
+; padded to the common length with NOPs.  The trailing comment of each block
+; states its running cycle total, and the pads are marked "; pad".
+; tools/check_cycles_fx06.js re-derives all of it from the asm6809 listing and
+; fails unless EVERY path costs exactly 311 cycles.
 ; ---------------------------------------------------------------------------
 oliv3_ProcessTick:
 
 ; ---- Channel 0 ------------------------------------------------------------
-        LDA     <oliv3_fxType0
-        BEQ     oliv3_arpChk0           ; fxType 0x00: arp iff fxParam != 0
-        CMPA    #$01
-        BEQ     oliv3_slideUp0
-        CMPA    #$02
-        BEQ     oliv3_slideDown0
-        BRA     oliv3_ptCh1             ; fxType >= 0x03: reserved
-
-oliv3_arpChk0:
-        LDA     <oliv3_fxParam0
-        BEQ     oliv3_ptCh1             ; (0x00, 0x00): no effect
-
-        ; phase 0 -> +0, phase 1 -> +X (high nibble), phase 2 -> +Y (low)
-        LDB     <oliv3_arpPhase0
-        BEQ     oliv3_arpBase0
-        CMPB    #1
-        BEQ     oliv3_arpHi0
-        ANDA    #$0F                    ; phase 2: Y
-        BRA     oliv3_arpOff0
-oliv3_arpHi0:
-        LSRA
-        LSRA
-        LSRA
-        LSRA                            ; phase 1: X
-        BRA     oliv3_arpOff0
-oliv3_arpBase0:
-        CLRA                            ; phase 0: base
-oliv3_arpOff0:
-        ; slot = noteIdx + offset, saturated to 95 (a pause cannot arp)
-        ADDA    <oliv3_tempNote0
-        CMPA    #96
-        BLO     oliv3_arpSlot0
-        LDA     #95
-oliv3_arpSlot0:
-        TFR     A,B
-        LSLB                            ; slot*2 (slot <= 95 -> < 256)
-        LDX     <oliv3_freqPtr
-        ABX
-        LDD     ,X
-        STD     <oliv3_freq0            ; arp REPLACES the frequency
-        INC     <oliv3_arpPhase0        ; 0 -> 1 -> 2 -> 0
-        LDA     <oliv3_arpPhase0
-        CMPA    #3
-        BLO     oliv3_ptCh1
-        CLR     <oliv3_arpPhase0
-        BRA     oliv3_ptCh1
-
-oliv3_slideUp0:
-        LDD     <oliv3_freq0
-        ADDB    <oliv3_fxParam0         ; 16-bit += 8-bit unsigned
-        ADCA    #0
-        STD     <oliv3_freq0
-        BRA     oliv3_ptCh1
-
-oliv3_slideDown0:
-        LDD     <oliv3_freq0
-        SUBB    <oliv3_fxParam0         ; 16-bit -= 8-bit unsigned
-        SBCA    #0
-        STD     <oliv3_freq0
-        BRA     oliv3_ptCh1
+; arp offset for the current phase: three paths, 27 cycles each
+        LDB     <oliv3_arpPhase0        ;  4     4
+        BEQ     oliv3_arpPh0_0          ;  3     7   phase 0 -> offset 0
+        LDA     <oliv3_fxParam0         ;  4    11
+        CMPB    #$02                    ;  2    13
+        BEQ     oliv3_arpPh2_0          ;  3    16   phase 2 -> offset Y
+        LSRA                            ;  2    18   phase 1 -> offset X
+        LSRA                            ;  2    20
+        LSRA                            ;  2    22
+        LSRA                            ;  2    24
+        BRA     oliv3_arpOff0           ;  3    27
+oliv3_arpPh2_0:                         ;      16
+        ANDA    #$0F                    ;  2    18
+        NOP                             ;  2    20   pad
+        NOP                             ;  2    22   pad
+        NOP                             ;  2    24   pad
+        BRA     oliv3_arpOff0           ;  3    27
+oliv3_arpPh0_0:                         ;       7
+        CLRA                            ;  2     9
+        NOP                             ;  2    11   pad
+        NOP                             ;  2    13   pad
+        NOP                             ;  2    15   pad
+        NOP                             ;  2    17   pad
+        NOP                             ;  2    19   pad
+        NOP                             ;  2    21   pad
+        NOP                             ;  2    23   pad
+        NOP                             ;  2    25   pad
+        NOP                             ;  2    27   pad
+oliv3_arpOff0:                          ;      27
+; slot = tempNote + offset, saturated to 95 (a pause cannot arp): 41 each way
+        ADDA    <oliv3_tempNote0        ;  4    31
+        CMPA    #96                     ;  2    33
+        BHS     oliv3_arpSat0           ;  3    36
+        NOP                             ;  2    38   pad
+        BRA     oliv3_arpSlot0          ;  3    41
+oliv3_arpSat0:                          ;      36
+        LDA     #95                     ;  2    38
+        BRA     oliv3_arpSlot0          ;  3    41
+oliv3_arpSlot0:                         ;      41
+; arp candidate -> Y (23 cycles, once per tick and per channel)
+        TFR     A,B                     ;  6    47
+        LSLB                            ;  2    49   slot*2 (slot <= 95 -> < 256)
+        LDX     <oliv3_freqPtr          ;  6    55
+        ABX                             ;  3    58
+        LDY     ,X                      ;  6    64
+; fx dispatch - arm entries: 71 (arp), 76 (down), 81 (up), 84 (no effect)
+        LDA     <oliv3_fxType0          ;  4    68
+        BEQ     oliv3_fxArp0            ;  3    71
+        CMPA    #$02                    ;  2    73
+        BEQ     oliv3_fxDown0           ;  3    76
+        CMPA    #$01                    ;  2    78
+        BEQ     oliv3_fxUp0             ;  3    81
+        BRA     oliv3_fxNone0           ;  3    84
+; every arm below reaches oliv3_ptCommit0 at 97
+oliv3_fxDown0:                          ;      76
+        LDD     >oliv3_freq0            ;  6    82
+        SUBB    <oliv3_fxParam0         ;  4    86   16-bit -= 8-bit unsigned
+        SBCA    #0                      ;  2    88
+        NOP                             ;  2    90   pad
+        NOP                             ;  2    92   pad
+        NOP                             ;  2    94   pad
+        BRA     oliv3_ptCommit0         ;  3    97
+oliv3_fxUp0:                            ;      81
+        LDD     <oliv3_freq0            ;  5    86
+        ADDB    <oliv3_fxParam0         ;  4    90   16-bit += 8-bit unsigned
+        ADCA    #0                      ;  2    92
+        NOP                             ;  2    94   pad
+        BRA     oliv3_ptCommit0         ;  3    97
+oliv3_fxNone0:                          ;      84
+        LDD     >oliv3_freq0            ;  6    90   no effect: re-store freq
+        NOP                             ;  2    92   pad
+        NOP                             ;  2    94   pad
+        BRA     oliv3_ptCommit0         ;  3    97
+oliv3_fxArp0:                           ;      71
+        LDB     <oliv3_arpPhase0        ;  4    75   advance 0 -> 1 -> 2 -> 0
+        LDX     #oliv3_arpNext          ;  3    78
+        ABX                             ;  3    81
+        LDA     ,X                      ;  4    85
+        STA     <oliv3_arpPhase0        ;  4    89
+        TFR     Y,D                     ;  6    95   arp REPLACES the frequency
+        NOP                             ;  2    97   pad
+oliv3_ptCommit0:                        ;      97
+        STD     <oliv3_freq0            ;  5   102
 
 ; ---- Channel 1 ------------------------------------------------------------
-oliv3_ptCh1:
-        LDA     <oliv3_fxType1
-        BEQ     oliv3_arpChk1
-        CMPA    #$01
-        BEQ     oliv3_slideUp1
-        CMPA    #$02
-        BEQ     oliv3_slideDown1
-        BRA     oliv3_ptDone
+; arp offset for the current phase: three paths, 27 cycles each
+        LDB     <oliv3_arpPhase1        ;  4     4
+        BEQ     oliv3_arpPh0_1          ;  3     7   phase 0 -> offset 0
+        LDA     <oliv3_fxParam1         ;  4    11
+        CMPB    #$02                    ;  2    13
+        BEQ     oliv3_arpPh2_1          ;  3    16   phase 2 -> offset Y
+        LSRA                            ;  2    18   phase 1 -> offset X
+        LSRA                            ;  2    20
+        LSRA                            ;  2    22
+        LSRA                            ;  2    24
+        BRA     oliv3_arpOff1           ;  3    27
+oliv3_arpPh2_1:                         ;      16
+        ANDA    #$0F                    ;  2    18
+        NOP                             ;  2    20   pad
+        NOP                             ;  2    22   pad
+        NOP                             ;  2    24   pad
+        BRA     oliv3_arpOff1           ;  3    27
+oliv3_arpPh0_1:                         ;       7
+        CLRA                            ;  2     9
+        NOP                             ;  2    11   pad
+        NOP                             ;  2    13   pad
+        NOP                             ;  2    15   pad
+        NOP                             ;  2    17   pad
+        NOP                             ;  2    19   pad
+        NOP                             ;  2    21   pad
+        NOP                             ;  2    23   pad
+        NOP                             ;  2    25   pad
+        NOP                             ;  2    27   pad
+oliv3_arpOff1:                          ;      27
+; slot = tempNote + offset, saturated to 95 (a pause cannot arp): 41 each way
+        ADDA    <oliv3_tempNote1        ;  4    31
+        CMPA    #96                     ;  2    33
+        BHS     oliv3_arpSat1           ;  3    36
+        NOP                             ;  2    38   pad
+        BRA     oliv3_arpSlot1          ;  3    41
+oliv3_arpSat1:                          ;      36
+        LDA     #95                     ;  2    38
+        BRA     oliv3_arpSlot1          ;  3    41
+oliv3_arpSlot1:                         ;      41
+; arp candidate -> Y (23 cycles, once per tick and per channel)
+        TFR     A,B                     ;  6    47
+        LSLB                            ;  2    49   slot*2 (slot <= 95 -> < 256)
+        LDX     <oliv3_freqPtr          ;  6    55
+        ABX                             ;  3    58
+        LDY     ,X                      ;  6    64
+; fx dispatch - arm entries: 71 (arp), 76 (down), 81 (up), 84 (no effect)
+        LDA     <oliv3_fxType1          ;  4    68
+        BEQ     oliv3_fxArp1            ;  3    71
+        CMPA    #$02                    ;  2    73
+        BEQ     oliv3_fxDown1           ;  3    76
+        CMPA    #$01                    ;  2    78
+        BEQ     oliv3_fxUp1             ;  3    81
+        BRA     oliv3_fxNone1           ;  3    84
+; every arm below reaches oliv3_ptCommit1 at 97
+oliv3_fxDown1:                          ;      76
+        LDD     >oliv3_freq1            ;  6    82
+        SUBB    <oliv3_fxParam1         ;  4    86   16-bit -= 8-bit unsigned
+        SBCA    #0                      ;  2    88
+        NOP                             ;  2    90   pad
+        NOP                             ;  2    92   pad
+        NOP                             ;  2    94   pad
+        BRA     oliv3_ptCommit1         ;  3    97
+oliv3_fxUp1:                            ;      81
+        LDD     <oliv3_freq1            ;  5    86
+        ADDB    <oliv3_fxParam1         ;  4    90   16-bit += 8-bit unsigned
+        ADCA    #0                      ;  2    92
+        NOP                             ;  2    94   pad
+        BRA     oliv3_ptCommit1         ;  3    97
+oliv3_fxNone1:                          ;      84
+        LDD     >oliv3_freq1            ;  6    90   no effect: re-store freq
+        NOP                             ;  2    92   pad
+        NOP                             ;  2    94   pad
+        BRA     oliv3_ptCommit1         ;  3    97
+oliv3_fxArp1:                           ;      71
+        LDB     <oliv3_arpPhase1        ;  4    75   advance 0 -> 1 -> 2 -> 0
+        LDX     #oliv3_arpNext          ;  3    78
+        ABX                             ;  3    81
+        LDA     ,X                      ;  4    85
+        STA     <oliv3_arpPhase1        ;  4    89
+        TFR     Y,D                     ;  6    95   arp REPLACES the frequency
+        NOP                             ;  2    97   pad
+oliv3_ptCommit1:                        ;      97
+        STD     <oliv3_freq1            ;  5   102
 
-oliv3_arpChk1:
-        LDA     <oliv3_fxParam1
-        BEQ     oliv3_ptDone
-
-        LDB     <oliv3_arpPhase1
-        BEQ     oliv3_arpBase1
-        CMPB    #1
-        BEQ     oliv3_arpHi1
-        ANDA    #$0F                    ; phase 2: Y
-        BRA     oliv3_arpOff1
-oliv3_arpHi1:
-        LSRA
-        LSRA
-        LSRA
-        LSRA                            ; phase 1: X
-        BRA     oliv3_arpOff1
-oliv3_arpBase1:
-        CLRA                            ; phase 0: base
-oliv3_arpOff1:
-        ADDA    <oliv3_tempNote1
-        CMPA    #96
-        BLO     oliv3_arpSlot1
-        LDA     #95
-oliv3_arpSlot1:
-        TFR     A,B
-        LSLB
-        LDX     <oliv3_freqPtr
-        ABX
-        LDD     ,X
-        STD     <oliv3_freq1
-        INC     <oliv3_arpPhase1
-        LDA     <oliv3_arpPhase1
-        CMPA    #3
-        BLO     oliv3_ptDone
-        CLR     <oliv3_arpPhase1
-        BRA     oliv3_ptDone
-
-oliv3_slideUp1:
-        LDD     <oliv3_freq1
-        ADDB    <oliv3_fxParam1
-        ADCA    #0
-        STD     <oliv3_freq1
-        BRA     oliv3_ptDone
-
-oliv3_slideDown1:
-        LDD     <oliv3_freq1
-        SUBB    <oliv3_fxParam1
-        SBCA    #0
-        STD     <oliv3_freq1
+; ---- Channel 2 (wavetable path only) --------------------------------------
+; Verbatim mirror of the channel 1 block.  Only the wavetable path of channel 2
+; reads these variables: oliv3_NextRow forces fxType2w = FX_NONE while channel 2
+; is a PCM sample or OFF, so this block then degenerates to a read-and-restore
+; of freq2w and touches nothing else.
+; arp offset for the current phase: three paths, 27 cycles each
+        LDB     <oliv3_arpPhase2w       ;  4     4
+        BEQ     oliv3_arpPh0_2w         ;  3     7   phase 0 -> offset 0
+        LDA     <oliv3_fxParam2w        ;  4    11
+        CMPB    #$02                    ;  2    13
+        BEQ     oliv3_arpPh2_2w         ;  3    16   phase 2 -> offset Y
+        LSRA                            ;  2    18   phase 1 -> offset X
+        LSRA                            ;  2    20
+        LSRA                            ;  2    22
+        LSRA                            ;  2    24
+        BRA     oliv3_arpOff2w          ;  3    27
+oliv3_arpPh2_2w:                        ;      16
+        ANDA    #$0F                    ;  2    18
+        NOP                             ;  2    20   pad
+        NOP                             ;  2    22   pad
+        NOP                             ;  2    24   pad
+        BRA     oliv3_arpOff2w          ;  3    27
+oliv3_arpPh0_2w:                        ;       7
+        CLRA                            ;  2     9
+        NOP                             ;  2    11   pad
+        NOP                             ;  2    13   pad
+        NOP                             ;  2    15   pad
+        NOP                             ;  2    17   pad
+        NOP                             ;  2    19   pad
+        NOP                             ;  2    21   pad
+        NOP                             ;  2    23   pad
+        NOP                             ;  2    25   pad
+        NOP                             ;  2    27   pad
+oliv3_arpOff2w:                         ;      27
+; slot = tempNote + offset, saturated to 95 (a pause cannot arp): 41 each way
+        ADDA    <oliv3_tempNote2w       ;  4    31
+        CMPA    #96                     ;  2    33
+        BHS     oliv3_arpSat2w          ;  3    36
+        NOP                             ;  2    38   pad
+        BRA     oliv3_arpSlot2w         ;  3    41
+oliv3_arpSat2w:                         ;      36
+        LDA     #95                     ;  2    38
+        BRA     oliv3_arpSlot2w         ;  3    41
+oliv3_arpSlot2w:                        ;      41
+; arp candidate -> Y (23 cycles, once per tick and per channel)
+        TFR     A,B                     ;  6    47
+        LSLB                            ;  2    49   slot*2 (slot <= 95 -> < 256)
+        LDX     <oliv3_freqPtr          ;  6    55
+        ABX                             ;  3    58
+        LDY     ,X                      ;  6    64
+; fx dispatch - arm entries: 71 (arp), 76 (down), 81 (up), 84 (no effect)
+        LDA     <oliv3_fxType2w         ;  4    68
+        BEQ     oliv3_fxArp2w           ;  3    71
+        CMPA    #$02                    ;  2    73
+        BEQ     oliv3_fxDown2w          ;  3    76
+        CMPA    #$01                    ;  2    78
+        BEQ     oliv3_fxUp2w            ;  3    81
+        BRA     oliv3_fxNone2w          ;  3    84
+; every arm below reaches oliv3_ptCommit2w at 97
+oliv3_fxDown2w:                         ;      76
+        LDD     >oliv3_freq2w           ;  6    82
+        SUBB    <oliv3_fxParam2w        ;  4    86   16-bit -= 8-bit unsigned
+        SBCA    #0                      ;  2    88
+        NOP                             ;  2    90   pad
+        NOP                             ;  2    92   pad
+        NOP                             ;  2    94   pad
+        BRA     oliv3_ptCommit2w        ;  3    97
+oliv3_fxUp2w:                           ;      81
+        LDD     <oliv3_freq2w           ;  5    86
+        ADDB    <oliv3_fxParam2w        ;  4    90   16-bit += 8-bit unsigned
+        ADCA    #0                      ;  2    92
+        NOP                             ;  2    94   pad
+        BRA     oliv3_ptCommit2w        ;  3    97
+oliv3_fxNone2w:                         ;      84
+        LDD     >oliv3_freq2w           ;  6    90   no effect: re-store freq
+        NOP                             ;  2    92   pad
+        NOP                             ;  2    94   pad
+        BRA     oliv3_ptCommit2w        ;  3    97
+oliv3_fxArp2w:                          ;      71
+        LDB     <oliv3_arpPhase2w       ;  4    75   advance 0 -> 1 -> 2 -> 0
+        LDX     #oliv3_arpNext          ;  3    78
+        ABX                             ;  3    81
+        LDA     ,X                      ;  4    85
+        STA     <oliv3_arpPhase2w       ;  4    89
+        TFR     Y,D                     ;  6    95   arp REPLACES the frequency
+        NOP                             ;  2    97   pad
+oliv3_ptCommit2w:                       ;      97
+        STD     <oliv3_freq2w           ;  5   102
 
 oliv3_ptDone:
-        RTS
+        RTS                             ;  5   311
+
+; ---------------------------------------------------------------------------
+; arpNext - successor of oliv3_arpPhase0/1 (0 -> 1 -> 2 -> 0).  Ticks per row
+; is 6, i.e. exactly two 3-stage cycles, so every row restarts on phase 0.
+; ---------------------------------------------------------------------------
+oliv3_arpNext:
+        FCB     1, 2, 0
 
 
 ; ---------------------------------------------------------------------------
@@ -1033,19 +1272,34 @@ oliv3_NextRow:
 
         LDX     <oliv3_patternPtr0
 
-        LDA     ,X+
-        STA     <oliv3_tempNote0
+        LDA     ,X+                     ; noteIdx (0..96, or 0xFE = keep)
+        CMPA    #NOTE_KEEP
+        BNE     oliv3_noteReady0
+        LDA     #1
+        STA     <oliv3_keepNote0        ; keep: tempNote0 stays the current note
+        BRA     oliv3_noteDone0
 
+oliv3_noteReady0:
+        STA     <oliv3_tempNote0        ; new note (arp base for ProcessTick)
+        CLR     <oliv3_keepNote0
+
+oliv3_noteDone0:
         LDB     ,X+
         STB     <oliv3_tempInst0
 
         LDA     ,X+
         STA     <oliv3_tempVol0
 
-        LDA     ,X+                     ; fxType
-        STA     <oliv3_fxType0
-
+        LDB     ,X+                     ; fxType
         LDA     ,X+                     ; fxParam
+        BNE     oliv3_fxOk0             ; param != 0: arp / slide with a delta
+        TSTB
+        BNE     oliv3_fxOk0             ; (0x01|0x02, 0x00): slide of 0, keep it
+        LDB     #FX_NONE                ; (0x00, 0x00) = no effect: ProcessTick
+                                        ; would otherwise arp with a 0 offset
+                                        ; and snap freq back to freqTable[note]
+oliv3_fxOk0:
+        STB     <oliv3_fxType0
         STA     <oliv3_fxParam0
 
         LDB     ,X+                     ; repeat (offset 5, read LAST)
@@ -1061,6 +1315,18 @@ oliv3_NextRow:
         LDX     ,X
         STX     <oliv3_waveBase0
 
+        ; Volume (applied on every record, including a 0xFE "keep" row)
+        LDA     <oliv3_tempVol0
+        LDB     #22
+        MUL
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase0
+
+        ; 0xFE "keep": freq0 still holds the slid/arped pitch and phase0 /
+        ; arpPhase0 are still valid, so only the fx/vol/ins bytes apply.
+        TST     <oliv3_keepNote0
+        BNE     oliv3_doneCh0
+
         ; Frequency
         LDX     <oliv3_freqPtr
         LDA     <oliv3_tempNote0
@@ -1070,14 +1336,7 @@ oliv3_NextRow:
         LDD     ,X
         STD     <oliv3_freq0
 
-        ; Volume
-        LDA     <oliv3_tempVol0
-        LDB     #22
-        MUL
-        ADDD    <oliv3_volPtr
-        STD     <oliv3_volBase0
-
-        ; New record: reset waveform phase and arpeggio phase
+        ; New note: reset waveform phase and arpeggio phase
         CLR     <oliv3_phase0
         CLR     <oliv3_phase0+1
         CLR     <oliv3_arpPhase0
@@ -1096,19 +1355,32 @@ oliv3_doneCh0:
 
         LDX     <oliv3_patternPtr1
 
-        LDA     ,X+
-        STA     <oliv3_tempNote1
+        LDA     ,X+                     ; noteIdx (0..96, or 0xFE = keep)
+        CMPA    #NOTE_KEEP
+        BNE     oliv3_noteReady1
+        LDA     #1
+        STA     <oliv3_keepNote1        ; keep: tempNote1 stays the current note
+        BRA     oliv3_noteDone1
 
+oliv3_noteReady1:
+        STA     <oliv3_tempNote1        ; new note (arp base for ProcessTick)
+        CLR     <oliv3_keepNote1
+
+oliv3_noteDone1:
         LDB     ,X+
         STB     <oliv3_tempInst1
 
         LDA     ,X+
         STA     <oliv3_tempVol1
 
-        LDA     ,X+                     ; fxType
-        STA     <oliv3_fxType1
-
+        LDB     ,X+                     ; fxType
         LDA     ,X+                     ; fxParam
+        BNE     oliv3_fxOk1             ; param != 0: arp / slide with a delta
+        TSTB
+        BNE     oliv3_fxOk1             ; (0x01|0x02, 0x00): slide of 0, keep it
+        LDB     #FX_NONE                ; (0x00, 0x00) = no effect (see channel 0)
+oliv3_fxOk1:
+        STB     <oliv3_fxType1
         STA     <oliv3_fxParam1
 
         LDB     ,X+                     ; repeat (offset 5, read LAST)
@@ -1124,6 +1396,18 @@ oliv3_doneCh0:
         LDX     ,X
         STX     <oliv3_waveBase1
 
+        ; Volume (applied on every record, including a 0xFE "keep" row)
+        LDA     <oliv3_tempVol1
+        LDB     #22
+        MUL
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase1
+
+        ; 0xFE "keep": freq1 still holds the slid/arped pitch and phase1 /
+        ; arpPhase1 are still valid, so only the fx/vol/ins bytes apply.
+        TST     <oliv3_keepNote1
+        BNE     oliv3_doneCh1
+
         ; Frequency
         LDX     <oliv3_freqPtr
         LDA     <oliv3_tempNote1
@@ -1133,14 +1417,7 @@ oliv3_doneCh0:
         LDD     ,X
         STD     <oliv3_freq1
 
-        ; Volume
-        LDA     <oliv3_tempVol1
-        LDB     #22
-        MUL
-        ADDD    <oliv3_volPtr
-        STD     <oliv3_volBase1
-
-        ; New record: reset waveform phase and arpeggio phase
+        ; New note: reset waveform phase and arpeggio phase
         CLR     <oliv3_phase1
         CLR     <oliv3_phase1+1
         CLR     <oliv3_arpPhase1
@@ -1151,37 +1428,62 @@ oliv3_skipRead1:
         DEC     <oliv3_repeatCnt1
 
 oliv3_doneCh1:
-        ; ---- Channel 2 (PCM sample) ----
+        ; ---- Channel 2 (PCM sample or shared wavetable) ----
         LDA     <oliv3_repeatCnt2
         LBNE     oliv3_skipRead2
 
         LDX     <oliv3_patternPtr2
 
-        LDA     ,X+
+        LDA     ,X+                     ; noteIdx (meaning depends on ins bit 7)
         STA     <oliv3_tempNote2
 
-        LDB     ,X+
-        STB     <oliv3_tempInst2        ; sample index
+        LDB     ,X+                     ; insIdx (bit 7 = shared wavetable)
+        STB     <oliv3_tempInst2
 
-        LDA     ,X+
+        LDA     ,X+                     ; volIdx
         STA     <oliv3_tempVol2
 
-        LDA     ,X+                     ; fxType (ignored on channel 2)
-        LDA     ,X+                     ; fxParam (ignored on channel 2)
+oliv3_fxPair2:                          ; (label only: the fx-decode check in
+                                        ;  tools/emulate_fx06.js starts here)
+        LDB     ,X+                     ; fxType
+        LDA     ,X+                     ; fxParam
+
+        ; (0x00, 0x00) -> FX_NONE, exactly as on ch0/ch1: arpeggio with a zero
+        ; parameter would snap freq2w back to freqTable[tempNote2w].  The pair
+        ; is stored for both paths; the sample path then forces FX_NONE.
+        BNE     oliv3_fxOk2w            ; param != 0: arp / slide with a delta
+        TSTB
+        BNE     oliv3_fxOk2w            ; (0x01|0x02, 0x00): slide of 0, keep it
+        LDB     #FX_NONE                ; (0x00, 0x00) = no effect
+oliv3_fxOk2w:
+        STB     <oliv3_fxType2w
+        STA     <oliv3_fxParam2w
 
         LDB     ,X+                     ; repeat (offset 5, read LAST)
         STB     <oliv3_repeatCnt2
 
         STX     <oliv3_patternPtr2
 
-        ; Volume (applied on every new record)
+        ; Volume (applied on every new record, on both paths)
         LDA     <oliv3_tempVol2
         LDB     #22
         MUL
         ADDD    <oliv3_volPtr
         STD     <oliv3_volBase2
 
-        ; Note byte dispatch:
+        ; ins bit 7: 1 = shared wavetable (full fx, mirror of ch0/ch1),
+        ;            0 = PCM sample (v1: fx bytes are ignored)
+        LDA     <oliv3_tempInst2
+        LBMI    oliv3_ch2wStart
+
+        ; ---- PCM sample record ----
+        ; The wavetable fx stage of oliv3_ProcessTick runs unconditionally, so
+        ; put it in its inert state here: freq2w / tempNote2w / arpPhase2w are
+        ; NOT maintained on the sample path and must never be acted upon.
+        LDB     #FX_NONE
+        STB     <oliv3_fxType2w
+
+        ; Note byte dispatch (sample path):
         ;   0xFF = continue (keep pitch/sample)
         ;   0x60 = note off (silence)
         ;   else = trigger note 0..95
@@ -1210,11 +1512,10 @@ oliv3_doneCh1:
         ; sampleBase2 = sampleDataPtr + offset
         ; sampleLen2  = length (End)
         ; loopStart   = Start del loop ($FFFF = no loop)
-        ; instrument byte: bit 7 = 1 -> wavetable condivisa, 0 -> sample PCM
-        LDA     <oliv3_tempInst2
-        BMI     oliv3_trigWave2
-
+        ; (ins bit 7 was already dispatched above: wavetable records never
+        ;  reach this point, so the index used here is a plain sample index.)
         CLR     <oliv3_ch2Mode
+        LDA     <oliv3_tempInst2        ; MUL is A*B, and A no longer holds ins
         LDB     #6                      ; 6 byte per entry nella directory!
         MUL
         ADDD    <oliv3_sampleDirPtr
@@ -1249,28 +1550,83 @@ oliv3_doneCh1:
         STD     oliv3_ch2WrapJmp+1
         BRA     oliv3_trigResetPhase2
 
-        ; ---------------------------------------------------------------------------
-; Trigger WAVETABLE sul canale 2
-; Usa waveTableAddrs e freqPtr, esattamente come i canali 0 e 1.
 ; ---------------------------------------------------------------------------
-oliv3_trigWave2:
-        ANDA    #$7F
-        LSLA
-        LDX     #oliv3_waveTableAddrs
-        LEAX    A,X
-        LDD     ,X
-        STD     <oliv3_waveBase2
-
-        LDX     <oliv3_freqPtr
+; Wavetable record on channel 2 (mirror of the ch0/ch1 record path).
+;
+; Note byte:
+;   0xFE          = keep (v0x06): apply fx / volume / instrument, preserve
+;                   freq2w, phase2w and the arpeggio base tempNote2w
+;   0xFF          = legacy keep (pre-v0x06 ch2 wavetable records): same
+;   0x60          = OFF (silence).  This wins over the "pause" note: on
+;                   channel 2 the 0x60 sentinel is checked first, so note 96
+;                   is only reachable as a note index on channels 0/1.
+;   0..95         = new note
+; Neither 0xFE nor 0xFF may be stored in tempNote2w or index freqPtr.
+;
+; A keep is honoured only while a wavetable note is active.  ch2Mode is set by
+; the new-note path below and cleared by a sample trigger or OFF, so
+; ch2Mode == 0 means freq2w / arpPhase2w hold no valid state: the keep is then
+; ignored and the wavetable fx stage is left inert (see oliv3_ch2wKeepVoid).
+; ---------------------------------------------------------------------------
+oliv3_ch2wStart:
         LDA     <oliv3_tempNote2
+        CMPA    #NOTE_KEEP              ; 0xFE
+        BEQ     oliv3_ch2wDoKeep
+        CMPA    #$FF                    ; legacy keep
+        BEQ     oliv3_ch2wDoKeep
+        CMPA    #$60                    ; note off
+        LBEQ    oliv3_offCh2
+
+        ; ---- New note 0..95 ----
+        STA     <oliv3_tempNote2w       ; arp base (never 0xFE / 0xFF)
+        CLR     <oliv3_keepNote2w
+        BRA     oliv3_ch2wIns
+
+oliv3_ch2wDoKeep:
+        ; "keep" keeps the pitch/phase/arp base: only valid with a live note
+        TST     <oliv3_ch2Mode
+        LBEQ    oliv3_ch2wKeepVoid
+        LDA     #1
+        STA     <oliv3_keepNote2w       ; tempNote2w stays the current note
+        BRA     oliv3_ch2wIns
+
+oliv3_ch2wKeepVoid:
+        ; No wavetable note is active: there is nothing to keep and the fx
+        ; stage must not act on stale freq2w / tempNote2w.  Leave ch2 as it
+        ; is (silent sample or OFF) and force FX_NONE.
+        LDB     #FX_NONE
+        STB     <oliv3_fxType2w
+        BRA     oliv3_doneCh2
+
+oliv3_ch2wIns:
+        ; waveBase2 = waveTableAddrs[insIdx & 0x7F]
+        LDB     <oliv3_tempInst2
+        ANDB    #$7F
+        LSLB
+        LDX     #oliv3_waveTableAddrs
+        ABX
+        LDX     ,X
+        STX     <oliv3_waveBase2
+
+        ; "keep": freq2w still holds the slid/arped pitch and phase2w /
+        ; arpPhase2w are still valid, so only the fx/vol/ins bytes apply.
+        TST     <oliv3_keepNote2w
+        BNE     oliv3_doneCh2
+
+        ; Frequency
+        LDX     <oliv3_freqPtr
+        LDA     <oliv3_tempNote2w
         TFR     A,B
         LSLB
         ABX
         LDD     ,X
         STD     <oliv3_freq2w
 
+        ; New note: reset waveform phase and arpeggio phase
         CLR     <oliv3_phase2w
         CLR     <oliv3_phase2w+1
+        CLR     <oliv3_arpPhase2w
+
         LDA     #1
         STA     <oliv3_ch2Mode
         BRA     oliv3_doneCh2
@@ -1290,6 +1646,9 @@ oliv3_trigResetPhase2:
 
 oliv3_offCh2:
         CLR     <oliv3_ch2Mode
+        ; OFF: the wavetable fx stage must be inert (no live note to act on)
+        LDB     #FX_NONE
+        STB     <oliv3_fxType2w
         ; Note OFF / Silence: lunghezza 0 forza il bounds check a fallire subito
         LDD     #0
         STD     <oliv3_sampleLen2
@@ -1439,6 +1798,10 @@ oliv3_tempNote2:       RMB 1
 oliv3_tempInst2:       RMB 1
 oliv3_tempVol2:        RMB 1
 
+; keep-row flags (0xFE on ch0/ch1, 0xFE or legacy 0xFF on the ch2 wavetable path)
+oliv3_keepNote0:       RMB 1          ; 1 = current ch0 record is a keep row
+oliv3_keepNote1:       RMB 1          ; 1 = current ch1 record is a keep row
+
 oliv3_waveTableAddrs:  RMB 32
 oliv3_songFinished:    RMB 1
 
@@ -1454,11 +1817,24 @@ oliv3_fxParam1:        RMB 1
 oliv3_arpPhase0:       RMB 1
 oliv3_arpPhase1:       RMB 1
 
+; v0x06 channel 2 wavetable fx state (read/written by oliv3_ProcessTick).
+;
+; Direct-page budget: SONGDATA starts at ORG $3100, so the direct page ends at
+; $30FF.  These five bytes are the only allocation of the ch2-wavetable fx
+; feature: before them $30A0..$30FF (96 bytes) were free, after them
+; $30A5..$30FF (91 bytes) stay free.  Nothing may be added past $30FF without
+; moving SONGDATA.
+oliv3_tempNote2w:      RMB 1          ; arp base for the ch2 wavetable path
+oliv3_fxType2w:        RMB 1          ; FX_NONE while ch2 is a sample or OFF
+oliv3_fxParam2w:       RMB 1
+oliv3_arpPhase2w:      RMB 1
+oliv3_keepNote2w:      RMB 1          ; 1 = current ch2 wavetable record is a keep row
+
 ; ---------------------------------------------------------------------------
 ; Data
 ; ---------------------------------------------------------------------------
         ORG     $3100
 SONGDATA:
-        INCLUDEBIN "provapitchup.bin"
+        INCLUDEBIN "90s.bin"
 
         END     oliv3_START

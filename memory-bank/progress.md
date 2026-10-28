@@ -8,6 +8,19 @@
   (2 wavetable + 1 PCM/loop/wave channel).
 - **v0x05** player + exporter: `main_simple.asm` ← `thomsonBin3chSimple.cpp`
   (3 wavetable channels, no volume, fixed per-channel instrument).
+- **v0x06** (experimental) player + exporter: `main_pcm_loop_fx06.asm`
+  ← `thomsonBin2ch1pcmFx.cpp` (v0x04 + 6-byte fx records, 6 ticks per row,
+  arpeggio / slide up / slide down on ch0–1 **and on channel 2 when it plays a
+  shared wavetable**; channel 2 PCM-sample records still ignore fx).
+  `oliv3_ProcessTick` is **isochronous at 311 cycles** on every path
+  (102 per channel block × 3 + RTS 5), enforced by NOP padding on the cheaper
+  paths and checked by `tools/check_cycles_fx06.js` (static, 13824 listing
+  paths) and `tools/emulate_fx06.js` (executes the assembled bytes, 7056 tick
+  runs + 12 machine-code `oliv3_NextRow` record tests, model cross-check on all
+  three blocks; negative control: `--expect 209` fails in both tools).
+  Timing: `C_LOOP = 200`,
+  `C_ROW = 6*311 + 5*61 + 77 + 191 = 2439` (provisional: the 191 term is a
+  placeholder, and the measured `oliv3_NextRow` alone is 483..783 cycles).
 - All three active exporters write the `TH3` magic + correct variant ID
   (`0x03`/`0x04`/`0x05`).
 - Common exporter code factored into `thomson/thomsonCommon.{cpp,h}`.
