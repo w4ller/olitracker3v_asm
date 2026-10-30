@@ -14,8 +14,13 @@
  * reference model of the documented behaviour. It also re-counts the cycles of
  * every run and fails unless the routine took exactly 311.
  *
- * Three things are covered:
+ * Six things are covered:
  *   * the tick stage  - oliv3_ProcessTick, entry to RTS, every path;
+ *   * the note space  - the tick seeded the way a record decode leaves it
+ *                       (slidePtr/noteBase/arpOff already computed), so the
+ *                       FINE_BASE..FINE_PMAX clamps, the PAUSE note 96 and the
+ *                       arpeggio offsets are exercised on table addresses, not
+ *                       on synthetic frequencies;
  *   * the fx decode   - the oliv3_NextRow snippets that rewrite (0x00, 0x00)
  *                       to FX_NONE (0x03), which is what keeps the arpeggio
  *                       stage away from a zero parameter.  The ch0/ch1 code and
@@ -27,12 +32,30 @@
  *                       sample<->wavetable transitions.  It also reports the
  *                       measured cycle cost of NextRow per record type, which
  *                       is what the exporter's C_ROW placeholder stands for.
+ *                       The arp<->slide hand-off is then run as one continuous
+ *                       sequence (decode, tick, decode, tick, ...) with no
+ *                       reseeding, which is the only way a stale slidePtr or a
+ *                       missed arpOff reload can show up;
+ *   * oliv3_BuildFineTable - the startup builder, writing through the same
+ *                       window the tick reads through: exactly 6144 bytes in
+ *                       FINE_BANK, guard bands intact, entry page untouched and
+ *                       the page restored afterwards;
+ *   * the fail-safe  - $A7E7 bit 4 (the bank gate) has no readback, so the whole
+ *                       suite is repeated with it closed: the window never
+ *                       moves, the builder fills whatever page is mapped (the
+ *                       player's own) and the tick reads that page back.
+ *
+ * The interpreter itself is exercised first: a built-in self-test assembles
+ * nothing but runs hand-written operand cases (PSHS/PULS, JSR/RTS, indexed
+ * modes, the 0x8e opcode) against known-good results, so a mistranslated
+ * opcode fails loudly instead of silently changing the numbers above.
  *
  * Usage:
  *   node tools/emulate_fx06.js [--lst <file>] [--bin <file>] [--expect <n>]
  *                              [--tick-only] [--quiet]
  *
- * --tick-only skips the fx-decode and NextRow sections (negative control).
+ * --tick-only skips the fx-decode, NextRow and hand-off sections (negative
+ * control: if the tick cases alone still fail, the bug is in the tick path).
  *
  * Defaults: --lst main_pcm_loop_fx06.lst --bin main_pcm_loop_fx06.bin
  *           --expect 311
@@ -106,6 +129,50 @@ function parseListing(file) {
 
 
 // ---------------------------------------------------------------------------
+// Physical memory and the banked window
+//
+// The player builds its fine-pitch table inside the 16 KB window that $A7E5
+// pages into $6000-$9FFF (see the "Banked fine-pitch table" comment block in
+// main_pcm_loop_fx06.asm).  The window is modelled PHYSICALLY, the way the
+// MAME mo6_map wiring behaves, so a wrong page shows up as wrong data instead
+// of being hidden by a flat, always-identity address space:
+//
+//   $6000-$7FFF  ->  phys[page*$4000 + $2000 + (addr-$6000)]
+//   $8000-$9FFF  ->  phys[page*$4000 +          (addr-$8000)]
+//
+// page is the value last written to $A7E5, and only while $A7E7 bit 4 is set.
+// $A7E7 is write-only on the machine (reads return video timing), and $A7E5
+// reads back the live page - both are modelled so the player's fail-safe
+// contract ("no code path depends on whether the write landed") can be tested
+// by closing the gate and running the same code again.
+// ---------------------------------------------------------------------------
+const PAGE_STRIDE = 0x4000;
+const PAGE_COUNT = 8;
+const physRam = new Uint8Array(PAGE_STRIDE * PAGE_COUNT);
+const WIN_LO = 0x6000;
+const WIN_HI = 0x9fff;
+const BANK_REG = 0xa7e5;
+const BANK_ENABLE_REG = 0xa7e7;
+const BANK_ENABLE_BIT = 0x10;
+const BANK_READ_FAKE = 0x5a; // what a read of the write-only $A7E7 returns
+
+let bankReg = 0;             // live value of the $A7E5 page register
+let bankWriteEnable = false; // $A7E7 bit 4: lets writes to $A7E5 land
+let bankWritesIgnored = 0;   // instrumentation: writes dropped by the gate
+
+// CPU address -> physical address inside the banked window.
+function windowPhys(addr, page) {
+  const off = (addr & 0xffff) - WIN_LO;
+  return page * PAGE_STRIDE + (off < 0x2000 ? 0x2000 + off : off - 0x2000);
+}
+
+// Physical address of a fine-table position (FINE_BASE..FINE_END) under `page`.
+function finePhys(page, offsetFromFineBase) {
+  return windowPhys(0x8000 + offsetFromFineBase, page);
+}
+
+
+// ---------------------------------------------------------------------------
 // Minimal 6809 interpreter
 //
 // Only the opcodes used by the fx stage of this player are implemented; an
@@ -115,12 +182,41 @@ function parseListing(file) {
 // ---------------------------------------------------------------------------
 const DP_BASE = 0x30; // the player sets DP = $30 at init: LDA #$30 / TFR A,DP
 
+// PSHS/PULS mask bits, in PUSH order: the last register pushed sits at ,S.
+// (Hardware encoding: $01 CC, $02 A, $04 B, $08 DP, $10 X, $20 Y, $40 U,
+// $80 PC.  A common mistake is reading the bits as if they were register
+// numbers, or charging 5 cycles flat.)
+const PP_ORDER = [
+  { bit: 0x80, reg: 'PC', bytes: 2 },
+  { bit: 0x40, reg: 'U', bytes: 2 },
+  { bit: 0x20, reg: 'Y', bytes: 2 },
+  { bit: 0x10, reg: 'X', bytes: 2 },
+  { bit: 0x08, reg: 'DP', bytes: 1 },
+  { bit: 0x04, reg: 'B', bytes: 1 },
+  { bit: 0x02, reg: 'A', bytes: 1 },
+  { bit: 0x01, reg: 'CC', bytes: 1 },
+];
+
+function pushOrder(mask) {
+  return PP_ORDER.filter((r) => (mask & r.bit) !== 0);
+}
+
+// PSHS/PULS cost 5 cycles plus one per byte moved.
+function pushPullBytes(mask) {
+  return pushOrder(mask).reduce((n, r) => n + r.bytes, 0);
+}
+
 // primary opcode -> instruction
 const OPS = {
   0x12: { m: 'NOP', mode: 'inh', cy: 2 },
   0x39: { m: 'RTS', mode: 'inh', cy: 5 },
   0x3a: { m: 'ABX', mode: 'inh', cy: 3 },
   0x44: { m: 'LSRA', mode: 'inh', cy: 2 },
+  0x34: { m: 'PSHS', mode: 'inh', cy: 5 },
+  0x35: { m: 'PULS', mode: 'inh', cy: 5 },
+  0x4a: { m: 'DECA', mode: 'inh', cy: 2 },
+  0x4c: { m: 'INCA', mode: 'inh', cy: 2 },
+  0x8c: { m: 'CMPX', mode: 'imm', cy: 4, w: 2 },
   0x4f: { m: 'CLRA', mode: 'inh', cy: 2 },
   0x58: { m: 'LSLB', mode: 'inh', cy: 2 },
   0x5d: { m: 'TSTB', mode: 'inh', cy: 2 },
@@ -131,14 +227,21 @@ const OPS = {
   0x0f: { m: 'CLR', mode: 'dir', cy: 6 },
 
   0x30: { m: 'LEAX', mode: 'idx', cy: 5 },
+  0x31: { m: 'LEAY', mode: 'idx', cy: 5 },
   0x3d: { m: 'MUL', mode: 'inh', cy: 11 },
+  0x46: { m: 'RORA', mode: 'inh', cy: 2 },
   0x49: { m: 'ROLA', mode: 'inh', cy: 2 },
+  0x54: { m: 'LSRB', mode: 'inh', cy: 2 },
+  0x56: { m: 'RORB', mode: 'inh', cy: 2 },
 
   0x20: { m: 'BRA', mode: 'rel', cy: 3 },
+  0x22: { m: 'BHI', mode: 'rel', cy: 3 },
+  0x23: { m: 'BLS', mode: 'rel', cy: 3 },
   0x24: { m: 'BHS', mode: 'rel', cy: 3 },
   0x25: { m: 'BLO', mode: 'rel', cy: 3 },
   0x26: { m: 'BNE', mode: 'rel', cy: 3 },
   0x27: { m: 'BEQ', mode: 'rel', cy: 3 },
+  0x2a: { m: 'BPL', mode: 'rel', cy: 3 },
 
   0x81: { m: 'CMPA', mode: 'imm', cy: 2 },
   0x82: { m: 'SBCA', mode: 'imm', cy: 2 },
@@ -149,14 +252,21 @@ const OPS = {
   0x8e: { m: 'LDX', mode: 'imm', cy: 3, w: 2 },
   0x96: { m: 'LDA', mode: 'dir', cy: 4 },
   0x97: { m: 'STA', mode: 'dir', cy: 4 },
+  0x93: { m: 'SUBD', mode: 'dir', cy: 6 },
+  0xb3: { m: 'SUBD', mode: 'ext', cy: 7 },
   0x9b: { m: 'ADDA', mode: 'dir', cy: 4 },
   0x9d: { m: 'JSR', mode: 'dir', cy: 7 },
   0x9e: { m: 'LDX', mode: 'dir', cy: 6 },
   0x9f: { m: 'STX', mode: 'dir', cy: 6 },
+  0xa1: { m: 'CMPA', mode: 'idx', cy: 4 },
   0xa3: { m: 'SUBD', mode: 'idx', cy: 6 },
   0xa6: { m: 'LDA', mode: 'idx', cy: 4 },
+  0xa7: { m: 'STA', mode: 'idx', cy: 4 },
   0xae: { m: 'LDX', mode: 'idx', cy: 6 },
-  0xbd: { m: 'JSR', mode: 'ext', cy: 9 },
+  0xb6: { m: 'LDA', mode: 'ext', cy: 5 },
+  0xb7: { m: 'STA', mode: 'ext', cy: 5 },
+  0xbd: { m: 'JSR', mode: 'ext', cy: 8 },
+  0xc0: { m: 'SUBB', mode: 'imm', cy: 2 },
   0xc1: { m: 'CMPB', mode: 'imm', cy: 2 },
   0xc3: { m: 'ADDD', mode: 'imm', cy: 4, w: 2 },
   0xc4: { m: 'ANDB', mode: 'imm', cy: 2 },
@@ -170,8 +280,14 @@ const OPS = {
   0xdb: { m: 'ADDB', mode: 'dir', cy: 4 },
   0xdc: { m: 'LDD', mode: 'dir', cy: 5 },
   0xdd: { m: 'STD', mode: 'dir', cy: 5 },
+  0xe0: { m: 'SUBB', mode: 'idx', cy: 4 },
+  0xe1: { m: 'CMPB', mode: 'idx', cy: 4 },
   0xe6: { m: 'LDB', mode: 'idx', cy: 4 },
+  0xe7: { m: 'STB', mode: 'idx', cy: 4 },
+  0xe4: { m: 'LSRD', mode: 'inh', cy: 2 },
   0xec: { m: 'LDD', mode: 'idx', cy: 5 },
+  0xed: { m: 'STD', mode: 'idx', cy: 5 },
+  0x6f: { m: 'CLR', mode: 'idx', cy: 6 },
   0xf3: { m: 'ADDD', mode: 'ext', cy: 7 },
   0xfc: { m: 'LDD', mode: 'ext', cy: 6 },
   0xfd: { m: 'STD', mode: 'ext', cy: 6 },
@@ -183,7 +299,11 @@ const OPS10 = {
   0x27: { m: 'LBEQ', mode: 'rel', cy: 5 },
   0x2b: { m: 'LBMI', mode: 'rel', cy: 5 },
   0x83: { m: 'CMPD', mode: 'imm', cy: 4, w: 2 },
+  0x93: { m: 'CMPD', mode: 'dir', cy: 6 },
+  0xa3: { m: 'CMPD', mode: 'idx', cy: 6 },
   0xae: { m: 'LDY', mode: 'idx', cy: 6 },
+  0x9e: { m: 'LDY', mode: 'dir', cy: 6 },
+  0x8e: { m: 'LDY', mode: 'imm', cy: 4, w: 2 },
 };
 
 
@@ -207,11 +327,31 @@ class CPU {
   }
 
   rd(addr) {
-    return this.mem[addr & 0xffff];
+    addr &= 0xffff;
+    if (addr === BANK_REG) return bankReg;
+    if (addr === BANK_ENABLE_REG) return BANK_READ_FAKE;
+    if (addr >= WIN_LO && addr <= WIN_HI) return physRam[windowPhys(addr, bankReg)];
+    return this.mem[addr];
   }
 
   wr(addr, value) {
-    this.mem[addr & 0xffff] = value & 0xff;
+    addr &= 0xffff;
+    value &= 0xff;
+    if (addr === BANK_REG) {
+      // Only lands while $A7E7 bit 4 is set (see the fail-safe contract).
+      if (bankWriteEnable) bankReg = value & (PAGE_COUNT - 1);
+      else bankWritesIgnored += 1;
+      return;
+    }
+    if (addr === BANK_ENABLE_REG) {
+      bankWriteEnable = (value & BANK_ENABLE_BIT) !== 0;
+      return;
+    }
+    if (addr >= WIN_LO && addr <= WIN_HI) {
+      physRam[windowPhys(addr, bankReg)] = value;
+      return;
+    }
+    this.mem[addr] = value;
   }
 
   rdw(addr) {
@@ -342,8 +482,38 @@ class CPU {
     switch (ins.m) {
       case 'NOP':
         break;
+      // INCA / DECA appear in oliv3_ProcessTick's arpeggio phase counter.
+      case 'INCA':
+        this.a = this.nz8(this.a + 1);
+        break;
+      case 'DECA':
+        this.a = this.nz8(this.a - 1);
+        break;
+      // CMPX #imm: only the oliv3_BuildFineTable tail loop uses it (Z/C).
+      case 'CMPX': {
+        const v = word();
+        const r = (this.x - v) & 0xffff;
+        this.nz16(r);
+        this.c = this.x < v ? 1 : 0;
+        this.v = 0;
+        break;
+      }
+      // PSHS/PULS: 5 cycles + one per byte moved, hardware mask bits, and the
+      // push order PC,U,Y,X,DP,B,A,CC (so ,S is the last register pushed).
+      case 'PSHS': {
+        const mask = this.rd(this.pc++);
+        for (const r of pushOrder(mask)) this.pushReg(r);
+        extra += pushPullBytes(mask);
+        break;
+      }
+      case 'PULS': {
+        const mask = this.rd(this.pc++);
+        for (const r of pushOrder(mask).reverse()) this.pullReg(r);
+        extra += pushPullBytes(mask);
+        break;
+      }
       case 'RTS':
-        this.pc = this.rdw(this.s + 1);
+        this.pc = this.rdw(this.s);
         this.s = (this.s + 2) & 0xffff;
         break;
       case 'ABX':
@@ -360,6 +530,26 @@ class CPU {
         this.c = (this.b & 0x80) !== 0 ? 1 : 0;
         this.b = this.nz8(this.b << 1);
         break;
+      case 'LSRB':
+        this.c = (this.b & 1) !== 0 ? 1 : 0;
+        this.b = this.nz8(this.b >>> 1);
+        break;
+      case 'RORB': {
+        const c = this.c;
+        this.c = this.b & 1;
+        this.b = this.nz8((this.b >>> 1) | (c << 7));
+        break;
+      }
+      case 'LSRD': {
+        const d = (this.a << 8) | this.b;
+        this.c = d & 1;
+        const v = (d >>> 1) & 0xffff;
+        this.a = (v >> 8) & 0xff;
+        this.b = v & 0xff;
+        this.nz16(v);
+        this.n = 0; // LSRD always clears N
+        break;
+      }
       case 'TSTB':
         this.nz8(this.b);
         break;
@@ -367,6 +557,12 @@ class CPU {
         const c = this.c;
         this.c = (this.a & 0x80) !== 0 ? 1 : 0;
         this.a = this.nz8(((this.a << 1) | c) & 0xff);
+        break;
+      }
+      case 'RORA': {
+        const c = this.c;
+        this.c = this.a & 1;
+        this.a = this.nz8((this.a >>> 1) | (c << 7));
         break;
       }
       case 'MUL': {
@@ -379,6 +575,9 @@ class CPU {
       }
       case 'LEAX':
         this.x = this.nz16(this.memAddr);
+        break;
+      case 'LEAY':
+        this.y = this.nz16(this.memAddr);
         break;
       case 'INC': {
         const v = this.nz8(this.rd(this.memAddr) + 1);
@@ -474,9 +673,11 @@ class CPU {
         this.subD(word(), true);
         break;
       case 'JSR': {
-        // Push the return address, then jump to the operand address.
+        // Push the return address at ,S (6809 predecrement), then jump to the
+        // operand address.  The offset matters: oliv3_ArpOffsets returns with
+        // PULS A,B,U,X,PC, which pops exactly this word back into PC.
         this.s = (this.s - 2) & 0xffff;
-        this.wrw(this.s + 1, this.pc);
+        this.wrw(this.s, this.pc);
         this.pc = this.memAddr;
         break;
       }
@@ -493,11 +694,20 @@ class CPU {
       case 'BNE':
         this.branch(this.z === 0);
         break;
+      case 'BPL':
+        this.branch(this.n === 0);
+        break;
       case 'BHS':
         this.branch(this.c === 0);
         break;
       case 'BLO':
         this.branch(this.c === 1);
+        break;
+      case 'BLS':
+        this.branch(this.c === 1 || this.z === 1);
+        break;
+      case 'BHI':
+        this.branch(this.c === 0 && this.z === 0);
         break;
       case 'LBNE':
         this.lbranch(this.z === 0);
@@ -516,6 +726,31 @@ class CPU {
     this.cycles += cost;
     this.steps += 1;
     return cost;
+  }
+
+  // PSHS/PULS helpers.  `bytes` decides 8- or 16-bit; CC is stack-only
+  // because no modelled path tests the interrupt mask.
+  pushReg({ reg, bytes }) {
+    if (bytes === 2) {
+      this.s = (this.s - 2) & 0xffff;
+      this.wrw(this.s, this.readReg(reg));
+    } else {
+      this.s = (this.s - 1) & 0xffff;
+      this.wr(this.s, reg === 'CC' ? 0x50 : this.readReg(reg));
+    }
+  }
+
+  pullReg({ reg, bytes }) {
+    let v;
+    if (bytes === 2) {
+      v = this.rdw(this.s);
+      this.s = (this.s + 2) & 0xffff;
+    } else {
+      v = this.rd(this.s);
+      this.s = (this.s + 1) & 0xffff;
+    }
+    if (reg === 'CC') return;
+    this.assign(reg, v);
   }
 
   branch(taken) {
@@ -581,8 +816,10 @@ class CPU {
         return this.s;
       case 'PC':
         return this.pc;
+      case 'DP':
+        return this.dp;
       case 'CC':
-        return 0;
+        return 0x50;
       default:
         throw new Error(`bad register ${name}`);
     }
@@ -612,6 +849,12 @@ class CPU {
       case 'S':
         this.s = value & 0xffff;
         break;
+      case 'DP':
+        this.dp = value & 0xff;
+        break;
+      case 'PC':
+        this.pc = value & 0xffff;
+        break;
       default:
         throw new Error(`bad TFR destination ${dst}`);
     }
@@ -624,40 +867,290 @@ const TFR_CODES = { 0: 'D', 1: 'X', 2: 'Y', 3: 'U', 4: 'S', 5: 'PC', 6: 'CC', 8:
 
 
 // ---------------------------------------------------------------------------
+// CPU self-test
+//
+// Every cycle number this tool reports comes from the interpreter below, so the
+// interpreter is proven before it is used.  PSHS/PULS are the opcodes that got
+// this wrong twice (a flat 5 cycles, and mask bits read as register numbers), so
+// the masks, the push order and the byte-based cost are all asserted here with
+// hand-assembled bytes, not with anything derived from the player listing.
+// ---------------------------------------------------------------------------
+function cpuSelfTest() {
+  const problems = [];
+
+  // Unbanked by design: a stack inside $6000-$9FFF would follow the page.
+  const UNBANKED_STACK = 0x4ffc;
+
+  const exec = (bytes, count, setup, init) => {
+    const m = new Uint8Array(0x10000);
+    bytes.forEach((b, i) => {
+      m[0x1000 + i] = b;
+    });
+    for (const [addr, value] of init || []) m[addr] = value;
+    const c = new CPU(m);
+    Object.assign(
+      c,
+      { pc: 0x1000, s: UNBANKED_STACK, a: 0xa5, b: 0x5a, x: 0x1234, y: 0x5678, u: 0x9abc, dp: DP_BASE },
+      setup || {}
+    );
+    for (let i = 0; i < count; i++) c.step();
+    return c;
+  };
+
+  const expect = (what, got, want) => {
+    if (got !== want) problems.push(`${what}: ${hex16(got)} != ${hex16(want)}`);
+  };
+
+  // NOP: the isochrony pads are all NOPs, so its cost is load-bearing.
+  {
+    const c = exec([0x12], 1);
+    expect('NOP cycles', c.cycles, 2);
+  }
+
+  // PSHS X,Y,U (mask $70 = X|Y|U): 5 + 6 bytes = 11 cycles.
+  {
+    const c = exec([0x34, 0x70], 1);
+    expect('PSHS X,Y,U cycles', c.cycles, 11);
+    expect('PSHS X,Y,U S', c.s, UNBANKED_STACK - 6);
+    // Push order PC,U,Y,X -> ,S = X, then Y, then U.
+    expect('PSHS X,Y,U ,S', c.rdw(c.s), 0x1234);
+    expect('PSHS X,Y,U 2,S', c.rdw(c.s + 2), 0x5678);
+    expect('PSHS X,Y,U 4,S', c.rdw(c.s + 4), 0x9abc);
+  }
+
+  // PULS X,Y,U: 11 cycles, restores the same registers, leaves S as found.
+  {
+    const c = exec([0x34, 0x70, 0x35, 0x70], 2);
+    expect('PSHS+PULS X,Y,U cycles', c.cycles, 22);
+    expect('PULS X,Y,U S', c.s, UNBANKED_STACK);
+    expect('PULS X,Y,U X', c.x, 0x1234);
+    expect('PULS X,Y,U Y', c.y, 0x5678);
+    expect('PULS X,Y,U U', c.u, 0x9abc);
+  }
+
+  // PSHS X (mask $10): 5 + 2 = 7, i.e. the 22-cycle pad tail needs TWO
+  // instructions (a PSHS and a PULS), never one.
+  {
+    const c = exec([0x34, 0x10], 1);
+    expect('PSHS X cycles', c.cycles, 7);
+  }
+  {
+    const c = exec([0x35, 0x10], 1);
+    expect('PULS X cycles', c.cycles, 7);
+  }
+
+  // PSHS A,B (mask $06): 7 cycles, and ,S = A, 1,S = B.
+  {
+    const c = exec([0x34, 0x06], 1);
+    expect('PSHS A,B cycles', c.cycles, 7);
+    expect('PSHS A,B ,S', c.rd(c.s), 0xa5);
+    expect('PSHS A,B 1,S', c.rd(c.s + 1), 0x5a);
+  }
+
+  // PSHS X,U,A,B (mask $56), the oliv3_ArpOffsets prologue: 11 cycles and the
+  // layout the subroutine's ,S / 1,S offsets rely on.
+  {
+    const c = exec([0x34, 0x56], 1);
+    expect('PSHS X,U,A,B cycles', c.cycles, 11);
+    expect('PSHS X,U,A,B ,S', c.rd(c.s), 0xa5);
+    expect('PSHS X,U,A,B 1,S', c.rd(c.s + 1), 0x5a);
+    expect('PSHS X,U,A,B 2,S', c.rdw(c.s + 2), 0x1234);
+    expect('PSHS X,U,A,B 4,S', c.rdw(c.s + 4), 0x9abc);
+  }
+
+  // PULS A,B,U,X,PC (mask $D6), the ArpOffsets epilogue: 5 + (1+1+2+2+2) = 13
+  // cycles per direction, and the pulled PC is taken as the new address.
+  {
+    const c = exec([0x34, 0xd6, 0x35, 0xd6], 2);
+    expect('PSHS+PULS A,B,U,X,PC cycles', c.cycles, 26);
+    expect('PULS A,B,U,X,PC X', c.x, 0x1234);
+    expect('PULS A,B,U,X,PC U', c.u, 0x9abc);
+    expect('PULS A,B,U,X,PC A', c.a, 0xa5);
+    expect('PULS A,B,U,X,PC B', c.b, 0x5a);
+    expect('PULS A,B,U,X,PC S', c.s, UNBANKED_STACK);
+    expect('PULS A,B,U,X,PC jump', c.pc, 0x1002);
+  }
+
+  // PSHS PC (mask $80) pushes the address of the next instruction: 7 cycles.
+  {
+    const c = exec([0x34, 0x80], 1);
+    expect('PSHS PC cycles', c.cycles, 7);
+    expect('PSHS PC value', c.rdw(c.s), 0x1002);
+  }
+
+  // LDX #imm (0x8E, 3 cycles) and LDY #imm (0x10 0x8E, 4 cycles): the two
+  // immediate forms, which differ by both page and cost.  Address arithmetic
+  // around FINE_BASE is built from these two.
+  {
+    const c = exec([0x8e, 0x80, 0x00], 1);
+    expect('LDX #imm cycles', c.cycles, 3);
+    expect('LDX #imm X', c.x, 0x8000);
+    expect('LDX #imm Y untouched', c.y, 0x5678);
+  }
+  {
+    const c = exec([0x10, 0x8e, 0x80, 0x00], 1);
+    expect('LDY #imm cycles', c.cycles, 4);
+    expect('LDY #imm Y', c.y, 0x8000);
+    expect('LDY #imm X untouched', c.x, 0x1234);
+  }
+
+  // JSR <dir> + RTS: 7 + 5 cycles, and the pushed return address points at the
+  // instruction after the JSR operand.  Every measured run ends by popping the
+  // SENTINEL through RTS, so the push and the pull are both load-bearing.
+  {
+    const c = exec([0x9d, 0x20, 0x12], 1, { dp: 0x20 }, [[0x2020, 0x39]]);
+    expect('JSR <dir> cycles', c.cycles, 7);
+    expect('JSR <dir> S', c.s, UNBANKED_STACK - 2);
+    expect('JSR <dir> pushed pc', c.rdw(c.s), 0x1002);
+    expect('JSR <dir> jumps', c.pc, 0x2020);
+  }
+  {
+    const c = exec([0x9d, 0x20, 0x12], 2, { dp: 0x20 }, [[0x2020, 0x39]]);
+    expect('JSR+RTS cycles', c.cycles, 7 + 5);
+    expect('JSR+RTS returned pc', c.pc, 0x1002);
+    expect('JSR+RTS S', c.s, UNBANKED_STACK);
+  }
+  // JSR extended: one more operand byte than JSR direct, so 8.  oliv3_NextRow
+  // calls oliv3_ArpOffsets this way, which is what the reported C_ROW cost
+  // contains.
+  {
+    const c = exec([0xbd, 0x20, 0x20, 0x12], 1, null, [[0x2020, 0x39]]);
+    expect('JSR >ext cycles', c.cycles, 8);
+    expect('JSR >ext jumps', c.pc, 0x2020);
+    expect('JSR >ext pushed pc', c.rdw(c.s), 0x1003);
+  }
+
+  // CMPD #imm + BLS: the note-base saturation (4 + 3 = 7 cycles).
+  {
+    const c = exec([0x10, 0x83, 0x97, 0xc0, 0x23, 0x02], 2, { a: 0x97, b: 0xc0 });
+    expect('CMPD #+BLS (equal) cycles', c.cycles, 7);
+    expect('CMPD #+BLS (equal) pc', c.pc, 0x1008);
+  }
+  {
+    const c = exec([0x10, 0x83, 0x97, 0xc0, 0x23, 0x02], 2, { a: 0x97, b: 0xc1 });
+    expect('CMPD #+BLS (greater) pc', c.pc, 0x1006);
+  }
+  {
+    const c = exec([0x10, 0x83, 0x97, 0xc0, 0x23, 0x02], 2, { a: 0x00, b: 0x00 });
+    expect('CMPD #+BLS (less) pc', c.pc, 0x1008);
+  }
+
+  // CLR ,X (6 cycles) and SUBB 1,S: the two new indexed forms ArpOffsets uses.
+  {
+    const c = exec([0x6f, 0x04], 1, { x: 0x2000 });
+    expect('CLR ,X cycles', c.cycles, 6);
+    expect('CLR ,X store', c.rd(0x2000), 0x00);
+  }
+  {
+    const c = exec([0xe0, 0x61], 1, { s: 0x4f00, b: 0x63 }, [[0x4f01, 0x07]]);
+    expect('SUBB 1,S cycles', c.cycles, 4);
+    expect('SUBB 1,S result', c.b, 0x63 - 0x07);
+  }
+
+  // The banked window is physical: $6000-$7FFF and $8000-$9FFF are the upper
+  // and lower halves of the selected page, so the same physical byte is
+  // reachable at two different CPU addresses and two pages never alias.
+  {
+    const savedReg = bankReg;
+    const savedEnable = bankWriteEnable;
+    bankReg = 0;
+    bankWriteEnable = false;
+    const c = exec([0x97, 0x10], 1, { dp: 0x60 }); // STA $6010 under page 0
+    expect('window $6010 -> phys page0+$2010', physRam[0x2000 + 0x10], 0xa5);
+    physRam[0x0010] = 0x33; // page 0, low half  ($8010)
+    physRam[0x2010] = 0x22; // page 0, high half ($6010)
+    physRam[0x8010] = 0x11; // page 2, low half  ($8010)
+    physRam[0xa010] = 0x44; // page 2, high half ($6010)
+    bankReg = 0;
+    expect('window $8010 under page 0', c.rd(0x8010), 0x33);
+    expect('window $6010 under page 0', c.rd(0x6010), 0x22);
+    bankReg = 2;
+    expect('window $8010 under page 2', c.rd(0x8010), 0x11);
+    expect('window $6010 under page 2', c.rd(0x6010), 0x44);
+    bankReg = savedReg;
+    bankWriteEnable = savedEnable;
+  }
+
+  if (problems.length > 0) {
+    console.error('CPU self-test FAILED:');
+    for (const p of problems) console.error(`  ${p}`);
+    return false;
+  }
+  return true;
+}
+
+
+// ---------------------------------------------------------------------------
 // Reference model of the documented tick behaviour
 // ---------------------------------------------------------------------------
 // Derived from the comment block above oliv3_ProcessTick, not from the code:
-//   fxType 0x00 -> arp: slot = tempNote + (0 | param>>4 | param&0x0F),
-//                  saturated to 95, freq = freqTable[slot]; phase advances
-//   fxType 0x01 -> freq += param
-//   fxType 0x02 -> freq -= param
-//   otherwise   -> freq unchanged
-// The arp phase advances only on the arp path.
+//   fxType 0x00 -> arp: pos = noteBase + arpOff[phase]*FINE_STEP, phase steps
+//                  0 -> 1 -> 2 -> 0, freq = fine[pos]
+//   fxType 0x01 -> pos = min(slidePtr + 2*param, FINE_PMAX)
+//   fxType 0x02 -> pos = max(slidePtr - 2*param, FINE_BASE)
+//   otherwise   -> freq and slidePtr unchanged
+// The arpeggio never moves slidePtr: it re-derives its position from noteBase,
+// so an arpeggio after a slide snaps back to the note base and a slide after an
+// arpeggio continues from where the slide stopped.
 function refTick(state) {
-  let freq = state.freq;
-  let phase = state.arpPhase;
+  const FB = 0x8000;              // FINE_BASE in main_pcm_loop_fx06.asm
+  const FPMAX = FB + 95 * 64;     // FINE_PMAX: note 95, fraction 0
+  const table = state.fineTable;
+  const at = (pos) => {
+    if (pos < FB || pos > FPMAX || (pos - FB) % 2 !== 0) {
+      throw new Error(
+        `reference model addressed $${pos.toString(16)}, outside FINE_BASE..FINE_PMAX`
+      );
+    }
+    return table[(pos - FB) / 2];
+  };
 
-  if (state.fxType === 0x00) {
-    const off = phase === 0 ? 0 : phase === 1 ? state.fxParam >> 4 : state.fxParam & 0x0f;
-    let slot = state.tempNote + off;
-    if (slot > 95) slot = 95;
-    freq = state.freqTable[slot];
-    phase = (phase + 1) % 3;
-  } else if (state.fxType === 0x01) {
-    freq = (freq + state.fxParam) & 0xffff;
-  } else if (state.fxType === 0x02) {
-    freq = (freq - state.fxParam) & 0xffff;
+  let phase = state.arpPhase;
+  let pos;
+  let slidePtr = state.slidePtr;
+
+  switch (state.fxType) {
+    case 0x00: {
+      if (phase < 0 || phase > 2) throw new Error(`arp phase ${phase} outside 0..2`);
+      // One 3-byte offset table per channel: [0, param>>4, param&$0F], both
+      // nibbles clamped to 95-note by oliv3_NextRow, so note+off <= 95.
+      pos = state.noteBase + state.arpOff[phase] * 64;
+      phase = (phase + 1) % 3;
+      break;
+    }
+    case 0x01:
+      pos = Math.min(state.slidePtr + 2 * state.fxParam, FPMAX);
+      slidePtr = pos;
+      break;
+    case 0x02:
+      pos = Math.max(state.slidePtr - 2 * state.fxParam, FB);
+      slidePtr = pos;
+      break;
+    default:
+      // No effect (FX_NONE and anything unknown): the stored frequency keeps
+      // whatever it holds - a plain note's value or the pitch a slide left -
+      // and the slide position is not touched.
+      return { freq: state.freq, phase, slidePtr: state.slidePtr };
   }
 
-  return { freq, phase };
+  return { freq: at(pos), phase, slidePtr };
 }
 
 // ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
-const FREQ_TABLE_ADDR = 0x4000; // scratch RAM above the image, outside the player
-const STACK_TOP = 0x6ffe; // S for the RTS under test
-const SENTINEL = 0x1234; // return address pushed for that RTS
+// Every scratch address is UNBANKED on purpose: $6000-$9FFF is the paged
+// window, so a stack or a record placed there would silently move between
+// pages as the player changes the bank.
+const FREQ_TABLE_ADDR = 0x4000; // scratch RAM above the image, outside $6000-$9FFF
+const STACK_TOP = 0x4ffe;      // S for the RTS under test
+const SENTINEL = 0x1234;       // return address pushed for that RTS
+const FINE_PAGE = 6;           // FINE_BANK in main_pcm_loop_fx06.asm
+const FINE_BASE = 0x8000;      // FINE_BASE
+const FINE_PMAX = FINE_BASE + 95 * 64;
+const FINE_NOTES = 96;
+const FINE_STEP = 64;
+const FINE_BYTES = FINE_NOTES * FINE_STEP; // 6144: the table has no tail
 
 function parseArgs(argv) {
   const opts = {
@@ -710,6 +1203,12 @@ function hex16(v) {
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
+
+  if (!cpuSelfTest()) {
+    console.error('refusing to run against an unproven cycle model');
+    process.exit(1);
+  }
+
   const { instructions, labels } = parseListing(opts.lst);
   const image = fs.readFileSync(opts.bin);
   const loadAddr = need(labels, 'oliv3_START');
@@ -718,7 +1217,7 @@ function main() {
   for (let i = 0; i < image.length; i++) mem[(loadAddr + i) & 0xffff] = image[i];
 
   // A fake frequency table: value = $0100 + slot*$0101, so every entry is
-  // distinct and neither zero nor $ffff can hide a bug.
+  // distinct, monotone and neither zero nor $ffff can hide a bug.
   const freqTable = new Array(96);
   for (let slot = 0; slot < 96; slot++) {
     freqTable[slot] = (0x0100 + slot * 0x0101) & 0xffff;
@@ -775,6 +1274,17 @@ function main() {
     sampleDirPtr: need(labels, 'oliv3_sampleDirPtr'),
     sampleDataPtr: need(labels, 'oliv3_sampleDataPtr'),
     waveTableAddrs: need(labels, 'oliv3_waveTableAddrs'),
+    // v0x06 note-space slide state (banked fine table, built at startup)
+    slidePtr0: need(labels, 'oliv3_slidePtr0'),
+    slidePtr1: need(labels, 'oliv3_slidePtr1'),
+    slidePtr2w: need(labels, 'oliv3_slidePtr2w'),
+    noteBase0: need(labels, 'oliv3_noteBase0'),
+    noteBase1: need(labels, 'oliv3_noteBase1'),
+    noteBase2w: need(labels, 'oliv3_noteBase2w'),
+    arpOff0: need(labels, 'oliv3_arpOff0'),
+    arpOff1: need(labels, 'oliv3_arpOff1'),
+    arpOff2w: need(labels, 'oliv3_arpOff2w'),
+    bankSaved: need(labels, 'oliv3_bankSaved'),
   };
 
   // freqPtr holds a big-endian word: the routine does LDX <oliv3_freqPtr.
@@ -786,10 +1296,54 @@ function main() {
   let runs = 0;
   let cycleSummary = new Map();
 
-  function runTick(ch0, ch1, ch2w) {
+  // ---- banked fine table -----------------------------------------------
+  // The player builds this at startup (oliv3_BuildFineTable) inside the page
+  // $A7E5 selects; here it is modelled in JS and written PHYSICALLY into page
+  // 6, so every table read the tick stage performs goes through the window and
+  // a missing/incorrect bank select shows up as wrong data.  Exactly 6144
+  // bytes: notes 0..95, 32 fractions each, no tail (the arpeggio offsets are
+  // clamped to 95-note, so no position outside notes 0..95 can be addressed).
+  const fineTable = refFineTable(freqTable);
+  const pokeFine = (i, v) => {
+    const p = finePhys(FINE_PAGE, i * 2);
+    physRam[p] = (v >> 8) & 0xff;
+    physRam[p + 1] = v & 0xff;
+  };
+  for (let i = 0; i < fineTable.length; i++) pokeFine(i, fineTable[i]);
+
+  // The player's own page: what oliv3_BankSetup finds on entry and what
+  // oliv3_ptDone must restore.  Page 0, gate open (a normal boot).  The gate is
+  // $A7E7 bit 4; it has no readback, so the whole suite is also run with it
+  // closed (see the fail-safe pass at the end).
+  let bankGateOpen = true;
+  const resetBank = () => {
+    bankReg = 0;
+    bankWriteEnable = bankGateOpen;
+    bankWritesIgnored = 0;
+  };
+  resetBank();
+
+  // Every measured run ends with the routine's RTS popping this word, so the
+  // return address is placed exactly where a real 6809 RTS reads it: at ,S.
+  const armSentinel = () => {
+    mem[STACK_TOP] = (SENTINEL >> 8) & 0xff;
+    mem[STACK_TOP + 1] = SENTINEL & 0xff;
+  };
+
+  // arpOff = [0, param>>4, param&$0F] with both nibbles clamped to 95-note,
+  // which is what oliv3_ArpOffsets computes in oliv3_NextRow.
+  const arpOffFor = (note, param) => {
+    const lim = Math.max(0, 95 - note);
+    return [0, Math.min(param >> 4, lim), Math.min(param & 0x0f, lim)];
+  };
+
+  // NextRow saturates noteBase at FINE_PMAX, so a PAUSE note (96) behaves as
+  // note 95 and the position can never leave the 6144-byte table.
+  const noteBaseFor = (note) => Math.min(FINE_BASE + note * 64, FINE_PMAX);
+
+function runTick(ch0, ch1, ch2w) {
     // The RTS at the end of the routine returns into SENTINEL.
-    mem[STACK_TOP + 1] = (SENTINEL >> 8) & 0xff;
-    mem[STACK_TOP + 2] = SENTINEL & 0xff;
+    armSentinel();
 
     mem[sym.fxType0] = ch0.fxType;
     mem[sym.fxParam0] = ch0.fxParam;
@@ -811,6 +1365,23 @@ function main() {
     mem[sym.tempNote2w] = ch2w.tempNote;
     mem[sym.freq2w] = (ch2w.freq >> 8) & 0xff;
     mem[sym.freq2w + 1] = ch2w.freq & 0xff;
+
+    // State a record decode leaves behind: the slide position (already a table
+    // address), the arpeggio note base and the 3-byte offset table.
+    const seed = (c, ptr, base, off) => {
+      const nb = noteBaseFor(c.tempNote);
+      mem[ptr] = (nb >> 8) & 0xff;
+      mem[ptr + 1] = nb & 0xff;
+      mem[base] = (nb >> 8) & 0xff;
+      mem[base + 1] = nb & 0xff;
+      const offs = arpOffFor(c.tempNote, c.fxParam);
+      for (let i = 0; i < 3; i++) mem[off + i] = offs[i];
+    };
+    seed(ch0, sym.slidePtr0, sym.noteBase0, sym.arpOff0);
+    seed(ch1, sym.slidePtr1, sym.noteBase1, sym.arpOff1);
+    seed(ch2w, sym.slidePtr2w, sym.noteBase2w, sym.arpOff2w);
+
+    resetBank();
 
     cpu.a = 0;
     cpu.b = 0;
@@ -837,12 +1408,26 @@ function main() {
       phase0: mem[sym.arpPhase0],
       phase1: mem[sym.arpPhase1],
       phase2w: mem[sym.arpPhase2w],
+      slide0: (mem[sym.slidePtr0] << 8) | mem[sym.slidePtr0 + 1],
+      slide1: (mem[sym.slidePtr1] << 8) | mem[sym.slidePtr1 + 1],
+      slide2w: (mem[sym.slidePtr2w] << 8) | mem[sym.slidePtr2w + 1],
       cycles: cpu.cycles,
+      bank: bankReg,
     };
 
-    const want0 = refTick({ ...ch0, freqTable });
-    const want1 = refTick({ ...ch1, freqTable });
-    const want2w = refTick({ ...ch2w, freqTable });
+    const wantState = (c) => ({
+      fineTable,
+      noteBase: noteBaseFor(c.tempNote),
+      slidePtr: noteBaseFor(c.tempNote),
+      arpOff: arpOffFor(c.tempNote, c.fxParam),
+      arpPhase: c.arpPhase,
+      fxType: c.fxType,
+      fxParam: c.fxParam,
+      freq: c.freq,
+    });
+    const want0 = refTick(wantState(ch0));
+    const want1 = refTick(wantState(ch1));
+    const want2w = refTick(wantState(ch2w));
 
     runs += 1;
     cycleSummary.set(got.cycles, (cycleSummary.get(got.cycles) || 0) + 1);
@@ -854,7 +1439,13 @@ function main() {
     if (got.phase0 !== want0.phase) problems.push(`arpPhase0 ${got.phase0} != ${want0.phase}`);
     if (got.phase1 !== want1.phase) problems.push(`arpPhase1 ${got.phase1} != ${want1.phase}`);
     if (got.phase2w !== want2w.phase) problems.push(`arpPhase2w ${got.phase2w} != ${want2w.phase}`);
+    // A slide moves its own position and nothing else; an arp moves nothing.
+    if (got.slide0 !== want0.slidePtr) problems.push(`slidePtr0 ${hex16(got.slide0)} != ${hex16(want0.slidePtr)}`);
+    if (got.slide1 !== want1.slidePtr) problems.push(`slidePtr1 ${hex16(got.slide1)} != ${hex16(want1.slidePtr)}`);
+    if (got.slide2w !== want2w.slidePtr) problems.push(`slidePtr2w ${hex16(got.slide2w)} != ${hex16(want2w.slidePtr)}`);
     if (got.cycles !== opts.expect) problems.push(`${got.cycles} cycles, expected ${opts.expect}`);
+    // oliv3_ptDone must put the player's own page back.
+    if (got.bank !== 0) problems.push(`bank restored to ${got.bank}, expected 0`);
 
     if (problems.length > 0) {
       failures.push({ ch0, ch1, ch2w, problems });
@@ -886,6 +1477,27 @@ function describeChannel(c) {
     runTick(combos[i], combos[(i * 7 + 13) % combos.length],
             combos[(i * 11 + 7) % combos.length]); // and mixed
   }
+
+  // The scratch world lives above the image and outside the banked window:
+  //   0x4400 + i*0x20  waveTableAddrs[i]  (16 entries)
+  //   0x4800..0x4984   pcmFreqPtr table   (97 entries * 4 bytes)
+  //   0x4a00           sampleDirPtr       (2 entries * 6 bytes)
+  //   0x4c00           sampleDataPtr
+  //   0x5800           volPtr             (22 bytes per volume row)
+  //   0x5200/0x5300/0x5400  the ch0/ch1/ch2 pattern records
+  // None of these may sit in $6000-$9FFF: that range is the page window, so it
+  // would follow whatever page the player has mapped at the time.
+  const NR_REC0 = 0x5200;
+  const NR_REC1 = 0x5300;
+  const NR_REC2 = 0x5400;
+  const NR_FAKE_REC = 0x5500; // record used by the fx-decode slice test
+  const NR_WAVE = 0x4400;
+  const NR_WAVE_STRIDE = 0x20;
+  const NR_PCM_FREQ = 0x4800;
+  const NR_SAMPLE_DIR = 0x4a00;
+  const NR_SAMPLE_DATA = 0x4c00;
+  const NR_VOL = 0x5800;
+  const FX_NONE = 0x03;
 
   // ---- fx decode: (0x00, 0x00) must be stored as FX_NONE ------------------
   // Executes the real oliv3_NextRow snippets.  For ch0/ch1 the run starts at
@@ -939,12 +1551,12 @@ function describeChannel(c) {
 
     const rows = [];
     for (const [fxType, fxParam] of cases) {
-      mem[0x5000] = fxType; // fake pattern record
-      mem[0x5001] = fxParam;
+      mem[NR_FAKE_REC] = fxType; // fake pattern record, above the stack
+      mem[NR_FAKE_REC + 1] = fxParam;
 
       cpu.a = 0;
       cpu.b = 0;
-      cpu.x = 0x5000;
+      cpu.x = NR_FAKE_REC;
       cpu.y = 0;
       cpu.u = 0;
       cpu.s = STACK_TOP;
@@ -990,27 +1602,11 @@ function describeChannel(c) {
   // state it leaves behind, including the rule that 0xFE/0xFF never reach
   // tempNote2w or index the frequency table.
   //
-  // The scratch world lives above the image and outside the player's own RAM:
-  //   0x4400 + i*0x20  waveTableAddrs[i]  (16 entries)
-  //   0x4800..0x4984   pcmFreqPtr table   (97 entries * 4 bytes)
-  //   0x4a00           sampleDirPtr       (2 entries * 6 bytes)
-  //   0x4c00           sampleDataPtr
-  //   0x5800           volPtr             (22 bytes per volume row)
-  //   0x6000/0x6100/0x6200  the ch0/ch1/ch2 pattern records
-  const NR_REC0 = 0x6000;
-  const NR_REC1 = 0x6100;
-  const NR_REC2 = 0x6200;
-  const NR_WAVE = 0x4400;
-  const NR_WAVE_STRIDE = 0x20;
-  const NR_PCM_FREQ = 0x4800;
-  const NR_SAMPLE_DIR = 0x4a00;
-  const NR_SAMPLE_DATA = 0x4c00;
-  const NR_VOL = 0x5800;
-  const FX_NONE = 0x03;
 
   const nrFailures = [];
   const nrTiming = [];
   let nrRuns = 0;
+  const goldenSequence = []; // arp/slide hand-off, one line per tick
 
   const wrWord = (addr, v) => {
     mem[addr] = (v >> 8) & 0xff;
@@ -1057,8 +1653,7 @@ function describeChannel(c) {
     cpu.cycles = 0;
     cpu.steps = 0;
     cpu.trace.length = 0;
-    mem[STACK_TOP + 1] = (SENTINEL >> 8) & 0xff;
-    mem[STACK_TOP + 2] = SENTINEL & 0xff;
+    armSentinel();
   }
 
   // Run oliv3_ProcessTick on the CURRENT direct-page state (no reseeding), so
@@ -1075,6 +1670,25 @@ function describeChannel(c) {
       freq2wAfter: rdWord(sym.freq2w),
       arpPhaseBefore,
       arpPhaseAfter: mem[sym.arpPhase2w],
+    };
+  }
+
+  function stepTickInPlace() {
+    cpuResetAt(sym.entry);
+    while (cpu.pc !== SENTINEL && cpu.steps < 1000) cpu.step();
+    if (cpu.pc !== SENTINEL) throw new Error('runaway execution inside oliv3_ProcessTick');
+    return {
+      cycles: cpu.cycles,
+      freq0: rdWord(sym.freq0),
+      freq1: rdWord(sym.freq1),
+      freq2w: rdWord(sym.freq2w),
+      arpPhase0: mem[sym.arpPhase0],
+      arpPhase1: mem[sym.arpPhase1],
+      arpPhase2w: mem[sym.arpPhase2w],
+      noteBase0: rdWord(sym.noteBase0),
+      slidePtr0: rdWord(sym.slidePtr0),
+      arpOff0: [mem[sym.arpOff0], mem[sym.arpOff0 + 1], mem[sym.arpOff0 + 2]],
+      bankSaved: mem[sym.bankSaved],
     };
   }
 
@@ -1108,8 +1722,18 @@ function describeChannel(c) {
     mem[sym.keepNote1] = 0;
 
     cpuResetAt(sym.nextRow);
-    while (cpu.pc !== SENTINEL && cpu.steps < 4000) cpu.step();
-    if (cpu.pc !== SENTINEL) throw new Error('runaway execution inside oliv3_NextRow');
+    while (cpu.pc !== SENTINEL && cpu.pc >= 0x2000 && cpu.steps < 4000) cpu.step();
+    if (cpu.pc !== SENTINEL) {
+      if (process.env.DBG_TRACE) {
+        console.error(
+          `nextRow "${o.name}" left pc=${hex16(cpu.pc)}; trace tail: ` +
+            cpu.trace.slice(-40).map(hex16).join(' ')
+        );
+      }
+      throw new Error(
+        `runaway execution inside oliv3_NextRow (pc ${hex16(cpu.pc)}, ${cpu.steps} steps)`
+      );
+    }
     nrRuns += 1;
 
     const snap = {
@@ -1134,6 +1758,27 @@ function describeChannel(c) {
       repeatCnt2: mem[sym.repeatCnt2],
       keepNote0: mem[sym.keepNote0],
       keepNote1: mem[sym.keepNote1],
+      // Note-space state: the base a new arpeggio derives from, the position a
+      // slide advances, and the 3-byte offset table the arpeggio indexes.
+      noteBase0: rdWord(sym.noteBase0),
+      noteBase1: rdWord(sym.noteBase1),
+      noteBase2w: rdWord(sym.noteBase2w),
+      slidePtr0: rdWord(sym.slidePtr0),
+      slidePtr1: rdWord(sym.slidePtr1),
+      slidePtr2w: rdWord(sym.slidePtr2w),
+      freq0: rdWord(sym.freq0),
+      freq1: rdWord(sym.freq1),
+      arpOff0: [mem[sym.arpOff0], mem[sym.arpOff0 + 1], mem[sym.arpOff0 + 2]],
+      arpOff1: [mem[sym.arpOff1], mem[sym.arpOff1 + 1], mem[sym.arpOff1 + 2]],
+      arpOff2w: [mem[sym.arpOff2w], mem[sym.arpOff2w + 1], mem[sym.arpOff2w + 2]],
+      arpPhase0: mem[sym.arpPhase0],
+      arpPhase1: mem[sym.arpPhase1],
+      fxType0: mem[sym.fxType0],
+      fxType1: mem[sym.fxType1],
+      fxParam0: mem[sym.fxParam0],
+      fxParam1: mem[sym.fxParam1],
+      tempNote0: mem[sym.tempNote0],
+      tempNote1: mem[sym.tempNote1],
     };
 
     // Invariant: a keep sentinel must never become the arpeggio base, because
@@ -1182,6 +1827,9 @@ function describeChannel(c) {
     // ch0/ch1 carry a plain note so the channel 2 assertions stay isolated.
     const FILL = [0x05, 0x00, 0x00, 0x00, 0x00, 0x00];
     const base = { ch0: FILL, ch1: FILL };
+    // ch2 as well: a record decode needs all three pointers, and a PCM note
+    // with no fx keeps the ch2 block quiet.
+    const base3 = { ch0: FILL, ch1: FILL, ch2: FILL };
 
     // 1. startup with a PCM sample record
     nrCase('ch2 sample note (startup)', {
@@ -1215,8 +1863,10 @@ function describeChannel(c) {
       waveBase2: NR_WAVE + 2 * NR_WAVE_STRIDE, volBase2: NR_VOL + 3 * 22,
       fxType2w: 0x01, fxParam2w: 0x02,
     });
-    nrTickCheck('ch2 wave note: slide-up applies on the next tick', {
-      freq2w: 0x0b0c,
+    nrTickCheck('ch2 wave note: slide-up lands 2 steps into the fine table', {
+      // note 10 fraction 0 is $0B0A; the slide adds 2*fxParam = 4 bytes, i.e.
+      // two 1/32-semitone steps -> $0B0A + 2*(257/32) = $0B1A
+      freq2w: 0x0b1a,
       arpPhase2w: 0,
     });
 
@@ -1329,7 +1979,329 @@ function describeChannel(c) {
     }, {
       ch2Mode: 0, fxType2w: FX_NONE, tempNote2w: 0x0a, freq2w: 0x0b0c, sampleLen2: 0x0000,
     });
+
+    // ---- note-space state: saturation and arp clamping --------------------
+    // Every channel derives noteBase/slidePtr from its note byte, and the arp
+    // offsets from its own fx parameter.  Both operations saturate: without the
+    // clamp, note 95 + a climb of $F nibbles would read past the last table
+    // byte on the very next tick.
+
+    // The PAUSE note 96 would put the base 64 bytes past the table; it is
+    // saturated, so the tick still reads a real byte.
+    nrCase('ch0 note 96 (PAUSE) saturates noteBase and slidePtr', {
+      ...base3, ch0: [0x60, 0x00, 0x00, 0x03, 0x00, 0x00],
+    }, {
+      tempNote0: 0x60,
+      noteBase0: FINE_PMAX,
+      slidePtr0: FINE_PMAX,
+      // lim = 95 - 96 is negative, so both nibbles clamp to 0: no climb at all.
+      arpOff0: (v) => v[0] === 0 && v[1] === 0 && v[2] === 0,
+      // freq0 comes from the table slot the note asks for, 96, which exists in
+      // the ROM's freq table only as the PAUSE slot (0 = silent).
+      freq0: 0x0000,
+    });
+
+    // note 90 + $9F: offsets (9, 15) clamp to (5, 5), so all three phases are
+    // at most note 95 = the last block of the table.
+    nrCase('ch0 arp offsets clamp to note 95', {
+      ...base3, ch0: [0x5a, 0x01, 0x22, 0x00, 0x9f, 0x00],
+    }, {
+      tempNote0: 0x5a,
+      noteBase0: 0x8000 + 90 * 64,
+      slidePtr0: 0x8000 + 90 * 64,
+      fxType0: 0x00, fxParam0: 0x9f,
+      arpOff0: (v) => v[0] === 0 && v[1] === 5 && v[2] === 5,
+    });
+
+    // A new note re-clamps an arpeggio whose effect memory continues: the same
+    // parameter against a lower note keeps the raw (9, 15) offsets.
+    nrCase('ch1 arp offsets are recomputed per note', {
+      ...base3, ch1: [0x0a, 0x01, 0x22, 0x00, 0x9f, 0x00],
+    }, {
+      noteBase1: 0x8000 + 10 * 64,
+      arpOff1: (v) => v[0] === 0 && v[1] === 9 && v[2] === 15,
+    });
+
+    // ---- golden sequence: arp <-> slide, no state reseeded ----------------
+    // The only test that follows the hand-off between the two routines: the
+    // record decode creates noteBase/slidePtr/arpOff, the ticks move slidePtr
+    // and arpPhase, and a later record must not resynchronise them by accident
+    // (a 0xFE keep row touches nothing in note space).
+    //
+    // The harness ships the fake frequency table note n = $0100 + n*$0101, so
+    // every fine-table value below is base + floor(diff*f/32), diff = $0101.
+    {
+      const seqProblem = (msg) =>
+        nrFailures.push({ name: 'golden arp/slide sequence', problems: [msg] });
+
+      // Decode one record, then run ticks one at a time: the decode and the
+      // tick alternate exactly as they do in the player, and nothing is reseeded.
+      // FX ids in the record: $00 arp, $01 slide up, $02 slide down, $03 none.
+      const decode = (name, rec) => runNextRow({ name, ...base3, ch0: rec });
+      const tick = (label, want, wantSlide) => {
+        const t = stepTickInPlace();
+        if (t.freq0 !== want) seqProblem(`${label}: freq0 ${hex16(t.freq0)} != ${hex16(want)}`);
+        if (t.slidePtr0 !== wantSlide)
+          seqProblem(`${label}: slidePtr0 ${hex16(t.slidePtr0)} != ${hex16(wantSlide)}`);
+        if (t.cycles !== opts.expect)
+          seqProblem(`${label}: ${t.cycles} cycles, expected ${opts.expect}`);
+        if (t.bankSaved !== 0) seqProblem(`${label}: bankSaved ${t.bankSaved} != 0`);
+        goldenSequence.push(
+          `${label.padEnd(18)} ${hex16(t.freq0)}  slide ${hex16(t.slidePtr0)}  phase ${t.arpPhase0}`
+        );
+        return t;
+      };
+
+      // 1. note 12, no fx: noteBase = slidePtr = $8000 + 12*64 = $8300,
+      //    freq0 = freqTable[12] = $0D0C, arpPhase cleared.
+      const s1 = decode('golden 1: note 12', [0x0c, 0x00, 0x00, 0x03, 0x00, 0x00]);
+      if (s1.noteBase0 !== 0x8300 || s1.slidePtr0 !== 0x8300)
+        seqProblem(`note 12: base/slide ${hex16(s1.noteBase0)}/${hex16(s1.slidePtr0)} != $8300`);
+      if (s1.freq0 !== 0x0d0c) seqProblem(`note 12: freq0 ${hex16(s1.freq0)} != $0D0C`);
+      if (s1.arpPhase0 !== 0) seqProblem(`note 12: arpPhase0 ${s1.arpPhase0} != 0`);
+
+      // 2. keep row with slide up 2: slidePtr $8300 -> $8304 -> $8308,
+      //    freq0 = fine[$8304] = $0D0C+16 and fine[$8308] = $0D0C+32.
+      const s2 = decode('golden 2: keep + slide up 2', [0xfe, 0x00, 0x00, 0x01, 0x02, 0x00]);
+      if (s2.noteBase0 !== 0x8300) seqProblem(`keep row rebased the note to ${hex16(s2.noteBase0)}`);
+      if (s2.slidePtr0 !== 0x8300) seqProblem(`keep row moved slidePtr to ${hex16(s2.slidePtr0)}`);
+      tick('slide up 2 #1', 0x0d1c, 0x8304);
+      tick('slide up 2 #2', 0x0d2c, 0x8308);
+
+      // 3. keep row with arp $47 = (4, 7): the offsets come from the CURRENT
+      //    base note, still 12 - not from the slid pitch.
+      const s3 = decode('golden 3: keep + arp $47', [0xfe, 0x00, 0x00, 0x00, 0x47, 0x00]);
+      if (!(s3.arpOff0[0] === 0 && s3.arpOff0[1] === 4 && s3.arpOff0[2] === 7))
+        seqProblem(`arp $47 offsets ${s3.arpOff0.join(',')} != 0,4,7`);
+      if (s3.slidePtr0 !== 0x8308) seqProblem(`arp row moved slidePtr to ${hex16(s3.slidePtr0)}`);
+      //    phase 0 -> base ($0D0C); phase 1 -> note 16 ($1110); phase 2 -> note
+      //    19 ($1413).  The arpeggio reads noteBase, so the slid position is
+      //    never used and slidePtr must stay at $8308.
+      tick('arp #1 (phase 0)', 0x0d0c, 0x8308);
+      tick('arp #2 (phase 1)', 0x1110, 0x8308);
+      const back = tick('arp #3 (phase 2)', 0x1413, 0x8308);
+      if (back.arpPhase0 !== 0) seqProblem(`arp phase ${back.arpPhase0} after 3 ticks, expected 0`);
+
+      // 4. keep row with slide down 1: the slide resumes where the arpeggio
+      //    never touched it, $8308 - 2 = $8306, fraction 3 -> $0D0C+24 = $0D24.
+      decode('golden 4: keep + slide down 1', [0xfe, 0x00, 0x00, 0x02, 0x01, 0x00]);
+      tick('slide down 1', 0x0d24, 0x8306);
+
+      // 5. and the up slide clamps at the last position of the table, not past
+      //    it: note 95, slide up $FF, one tick.
+      decode('golden 5: note 95 + slide up $FF', [0x5f, 0x00, 0x00, 0x01, 0xff, 0x00]);
+      tick('note 95 + up $FF', refFineTable(freqTable)[95 * 32], FINE_PMAX);
+    }
+
   }
+
+  // ---- oliv3_BuildFineTable -----------------------------------------------
+  // The builder runs once at startup, so it is checked for *content* and
+  // measured for cost, never for isochrony.  Three synthetic frequency tables
+  // cover the arithmetic corners:
+  //   small   - small diffs (what a 1 MHz phase-increment table looks like),
+  //             including a repeated note, i.e. a zero-width block;
+  //   extreme - one semitone with diff = $0F00, so diff*fraction reaches
+  //             119040: a builder that kept the product in 16 bits, or divided
+  //             before multiplying, breaks here;
+  //   dip     - non-monotone (one note lower than the previous one) and a
+  //             nonzero PAUSE slot: both must yield a flat block instead of a
+  //             backwards ramp, and note 95 must never read freqTable[96].
+  const FINE_TOTAL = FINE_BYTES;
+  const builderEntry = need(labels, 'oliv3_BuildFineTable');
+  const builderSetup = need(labels, 'oliv3_BankSetup');
+  const builderFailures = [];
+  const builderTiming = [];
+
+  function refFineTable(tab) {
+    const out = new Array(96 * 32);
+    for (let n = 0; n < 96; n++) {
+      const base = tab[n];
+      let diff = 0;
+      if (n !== 95 && tab[n + 1] >= base) diff = tab[n + 1] - base;
+      for (let f = 0; f < 32; f++) {
+        out[n * 32 + f] = (base + Math.floor((diff * f) / 32)) & 0xffff;
+      }
+    }
+    return out;
+  }
+
+  function runBuilder(tab, gateOpen) {
+    for (let i = 0; i < 97; i++) {
+      mem[FREQ_TABLE_ADDR + i * 2] = (tab[i] >> 8) & 0xff;
+      mem[FREQ_TABLE_ADDR + i * 2 + 1] = tab[i] & 0xff;
+    }
+    mem[sym.freqPtr] = (FREQ_TABLE_ADDR >> 8) & 0xff;
+    mem[sym.freqPtr + 1] = FREQ_TABLE_ADDR & 0xff;
+
+    // Startup order, as the player does it: oliv3_BankSetup maps FINE_BANK,
+    // then oliv3_BuildFineTable fills it.  A normal boot happens to have page 0
+    // mapped; with the $A7E7 gate closed the writes are dropped and the table
+    // lands in that entry page instead - that is the fail-safe case.
+    bankGateOpen = gateOpen;
+    resetBank();
+    const entryPage = bankReg; // page the machine had before the player ran
+    const tablePage = gateOpen ? FINE_PAGE : entryPage;
+    if (gateOpen && entryPage !== tablePage) {
+      // Sentinel page: if the write went anywhere but FINE_BANK it shows up here.
+      physRam.fill(0xa5, entryPage * PAGE_STRIDE, (entryPage + 1) * PAGE_STRIDE);
+    }
+    physRam.fill(0xa5, tablePage * PAGE_STRIDE, (tablePage + 1) * PAGE_STRIDE);
+
+    const tick = (entry, limit) => {
+      armSentinel();
+      cpu.a = 0;
+      cpu.b = 0;
+      cpu.x = 0;
+      cpu.y = 0;
+      cpu.u = 0;
+      cpu.s = STACK_TOP;
+      cpu.dp = DP_BASE;
+      cpu.n = 0;
+      cpu.z = 0;
+      cpu.c = 0;
+      cpu.pc = entry;
+      cpu.cycles = 0;
+      cpu.steps = 0;
+      cpu.trace.length = 0;
+      while (cpu.pc !== SENTINEL && cpu.steps < limit) cpu.step();
+      if (cpu.pc !== SENTINEL) throw new Error(`runaway execution at ${hex16(entry)}`);
+      return { cycles: cpu.cycles, steps: cpu.steps };
+    };
+
+    tick(builderSetup, 100);
+    const setupOk = bankReg === tablePage && mem[sym.bankSaved] === entryPage;
+    const { cycles, steps } = tick(builderEntry, 400000);
+
+    const out = new Array(96 * 32);
+    for (let i = 0; i < out.length; i++) {
+      const p = finePhys(tablePage, i * 2);
+      out[i] = (physRam[p] << 8) | physRam[p + 1];
+    }
+    return {
+      out,
+      cycles,
+      steps,
+      setupOk,
+      tablePage,
+      // $9800 ($8000+6144) to $9FFF must still hold the guard byte: the builder
+      // writes exactly 6144 bytes and has no saturation tail.
+      guardHigh:
+        physRam[finePhys(tablePage, FINE_TOTAL)] === 0xa5 &&
+        physRam[finePhys(tablePage, 0x1fff)] === 0xa5,
+      // With the gate open the table must have gone to FINE_BANK, not to the
+      // page that was mapped on entry.
+      entryPageUntouched: gateOpen ? physRam[windowPhys(0x8000, entryPage)] === 0xa5 : true,
+      bankAfter: bankReg,
+    };
+  }
+
+  const builderCases = [];
+
+  builderCases.push({
+    name: 'small diffs + repeated note',
+    tab: (() => {
+      const t = [];
+      let v = 0x0008;
+      for (let n = 0; n < 97; n++) {
+        t.push(v);
+        v += n % 7 === 3 ? 0 : 1 + (n % 5);
+      }
+      t[96] = 0x0000; // PAUSE slot
+      return t;
+    })(),
+  });
+
+  builderCases.push({
+    name: 'extreme diff $0F00 (needs > 16-bit product)',
+    tab: (() => {
+      const t = [];
+      for (let n = 0; n < 97; n++) t.push(0x0010 + n);
+      t[51] = 0xf000;
+      t[52] = 0xff00;
+      for (let n = 53; n < 96; n++) t[n] = 0xff00 + (n - 52) * 2;
+      t[96] = 0x0000;
+      return t;
+    })(),
+  });
+
+  builderCases.push({
+    name: 'non-monotone dip + nonzero PAUSE slot',
+    tab: (() => {
+      const t = [];
+      for (let n = 0; n < 97; n++) t.push(0x1000 + n * 50);
+      t[20] = t[19] - 5; // dip: block 19 must stay flat
+      t[21] = t[20] + 3;
+      t[96] = 0x7777; // must never reach note 95's block
+      return t;
+    })(),
+  });
+
+  for (const c of builderCases) {
+    const got = runBuilder(c.tab, true);
+    const want = refFineTable(c.tab);
+    builderTiming.push({ name: c.name, cycles: got.cycles, steps: got.steps, page: got.tablePage });
+    const problems = [];
+    for (let i = 0; i < want.length; i++) {
+      if (got.out[i] !== want[i]) {
+        const note = Math.floor(i / 32);
+        const frac = i % 32;
+        problems.push(
+          `note ${note} frac ${frac}: ${hex16(got.out[i])} != ${hex16(want[i])}`
+        );
+        if (problems.length >= 4) break;
+      }
+    }
+    if (!got.setupOk) problems.push('oliv3_BankSetup did not map FINE_BANK / save the entry page');
+    if (!got.guardHigh) problems.push(`wrote past FINE_BASE+${FINE_BYTES - 1} (no tail allowed)`);
+    if (!got.entryPageUntouched) problems.push('wrote into the entry page instead of FINE_BANK');
+    if (got.bankAfter !== FINE_PAGE) problems.push(`left page ${got.bankAfter} mapped, expected ${FINE_PAGE}`);
+    if (problems.length > 0) builderFailures.push({ name: c.name, problems });
+  }
+
+  // ---- fail-safe: $A7E7 bit 4 never set -----------------------------------
+  // BANK_REG is write-only, so the player can never know whether its select
+  // lands.  With the gate closed every store to it is dropped: the window never
+  // moves, oliv3_BankSetup's select is a no-op, and oliv3_BuildFineTable fills
+  // the page that is already mapped - the player's own, page 0.  The tick then
+  // reads that same page back, so the path works unchanged.  Only the address
+  // arithmetic (clamping, PAUSE slot) decides what goes in, and that is page
+  // independent, so the table content must come out identical.
+  const failSafeProblems = [];
+  let failSafeRuns = 0;
+  {
+    const built = runBuilder(freqTable, false);
+    if (built.tablePage !== 0)
+      failSafeProblems.push(`table landed in page ${built.tablePage}, expected the entry page 0`);
+    const want = refFineTable(freqTable);
+    for (let i = 0; i < want.length; i++) {
+      if (built.out[i] !== want[i]) {
+        failSafeProblems.push(
+          `note ${Math.floor(i / 32)} frac ${i % 32}: ${hex16(built.out[i])} != ${hex16(want[i])}`
+        );
+        break;
+      }
+    }
+    if (!built.guardHigh) failSafeProblems.push('the builder wrote past the last table byte');
+    if (bankWritesIgnored === 0) failSafeProblems.push('no store was dropped: the closed gate is not exercised');
+    if (bankReg !== 0) failSafeProblems.push(`page ${bankReg} is still mapped, expected the unmoved page 0`);
+
+    // Same tick cases, same model, every bank select dropped.  Page 6 is
+    // poisoned first so a read that somehow still reached the gate-open table
+    // would return zeroes and fail the model instead of matching by luck.
+    physRam.fill(0x00, FINE_PAGE * PAGE_STRIDE, (FINE_PAGE + 1) * PAGE_STRIDE);
+    const before = failures.length;
+    const runsBefore = runs;
+    for (let i = 0; i < combos.length; i += 37) {
+      runTick(combos[i], combos[i], combos[i]);
+      runTick(combos[i], combos[(i * 7 + 13) % combos.length], combos[(i * 11 + 7) % combos.length]);
+    }
+    failSafeRuns = runs - runsBefore;
+    if (failures.length !== before)
+      failSafeProblems.push(`${failures.length - before} tick case(s) mismatch with the gate closed`);
+  }
+  bankGateOpen = true;
+  resetBank();
 
   // ---- Report -------------------------------------------------------------
   if (!opts.quiet) {
@@ -1341,17 +2313,33 @@ function describeChannel(c) {
       `cycles    : ${cycles.map((c) => `${c} (${cycleSummary.get(c)} runs)`).join(', ')}`
     );
     console.log('');
-    console.log('fx decode inside oliv3_NextRow, stored (fxType, fxParam):');
-    for (const r of normRows) {
-      console.log(
-        `  ch${r.ch} ${hex8(r.inType)},${hex8(r.inParam)} -> ${hex8(r.outType)},${hex8(r.outParam)}  ${
-          normBad.includes(r) ? 'FAIL' : 'ok'
-        }`
-      );
+    if (!opts.tickOnly) {
+      console.log('fx decode inside oliv3_NextRow, stored (fxType, fxParam):');
+      for (const r of normRows) {
+        console.log(
+          `  ch${r.ch} ${hex8(r.inType)},${hex8(r.inParam)} -> ${hex8(r.outType)},${hex8(r.outParam)}  ${
+            normBad.includes(r) ? 'FAIL' : 'ok'
+          }`
+        );
+      }
+      console.log('');
+      console.log(`oliv3_NextRow machine-code runs: ${nrRuns}`);
+      for (const t of nrTiming) console.log(`  ${hex16(t.cycles)}  ${t.name}`);
+      console.log('');
     }
-    console.log('');
-    console.log(`oliv3_NextRow machine-code runs: ${nrRuns}`);
-    for (const t of nrTiming) console.log(`  ${hex16(t.cycles)}  ${t.name}`);
+    if (!opts.tickOnly && goldenSequence.length > 0) {
+      // One line per tick of the arp/slide hand-off, in the order the player
+      // runs them: the record decodes are interleaved, nothing is reseeded.
+      console.log('arp <-> slide hand-off (oliv3_NextRow then oliv3_ProcessTick):');
+      for (const line of goldenSequence) console.log(`  ${line}`);
+      console.log('');
+    }
+    console.log('oliv3_BuildFineTable (startup only, 6144 bytes at $8000):');
+    for (const t of builderTiming) {
+      // 32-bit: one full pass is well past $FFFF, so a 4-digit hex would lie.
+      const ms = (t.cycles / 1000).toFixed(1);
+      console.log(`  ${String(t.cycles).padStart(6)} cyc (~${ms} ms @1MHz)  ${t.name}`);
+    }
     console.log('');
   }
 
@@ -1383,13 +2371,40 @@ function describeChannel(c) {
     }
   }
 
-  const ok = failures.length === 0 && normBad.length === 0 && nrFailures.length === 0;
+  if (builderFailures.length > 0) {
+    console.error(`${builderFailures.length} oliv3_BuildFineTable case(s) mismatch:`);
+    for (const f of builderFailures) {
+      console.error(`  ${f.name}`);
+      for (const p of f.problems) console.error(`        ${p}`);
+    }
+  }
+
+  if (failSafeProblems.length > 0) {
+    console.error(`${failSafeProblems.length} fail-safe (closed $A7E7 gate) problem(s):`);
+    for (const p of failSafeProblems) console.error(`  ${p}`);
+  }
+
+  const ok =
+    failures.length === 0 &&
+    normBad.length === 0 &&
+    nrFailures.length === 0 &&
+    builderFailures.length === 0 &&
+    failSafeProblems.length === 0;
   if (ok) {
     console.log(`PASS  ${runs} tick runs, every path ${opts.expect} cycles, model match on all three fx blocks`);
-    console.log('PASS  fx decode: (0x00, 0x00) stored as FX_NONE on ch0, ch1 and the ch2 wavetable path');
     if (!opts.tickOnly) {
+      console.log('PASS  fx decode: (0x00, 0x00) stored as FX_NONE on ch0, ch1 and the ch2 wavetable path');
       console.log(`PASS  ${nrRuns} oliv3_NextRow machine-code runs (sample/wavetable/keep/OFF)`);
+      console.log(
+        `PASS  arp <-> slide hand-off: ${goldenSequence.length} consecutive ticks, exact frequencies`
+      );
     }
+    console.log(
+      `PASS  oliv3_BuildFineTable: ${builderCases.length} tables, 6144 bytes each, guard bands intact`
+    );
+    console.log(
+      `PASS  fail-safe: with the $A7E7 gate closed the table lands in the unmoved page and ${failSafeRuns} ticks still match`
+    );
   } else {
     console.log('FAIL  see the messages above');
   }

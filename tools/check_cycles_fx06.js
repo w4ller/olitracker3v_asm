@@ -90,7 +90,7 @@ const CYCLES = {
   COM: { dir: 6, idx: 6, ext: 7 },
 
   JMP: { dir: 3, idx: 3, ext: 4 },
-  JSR: { dir: 7, idx: 7, ext: 9 },
+  JSR: { dir: 7, idx: 7, ext: 8 },
 
   NOP: { inh: 2 },
   RTS: { inh: 5 },
@@ -123,9 +123,46 @@ const CYCLES = {
   LBCC: { rel: 5 }, LBCS: { rel: 5 }, LBHS: { rel: 5 }, LBLO: { rel: 5 },
   LBHI: { rel: 5 }, LBLS: { rel: 5 }, LBMI: { rel: 5 }, LBPL: { rel: 5 },
   LBVC: { rel: 5 }, LBVS: { rel: 5 },
+
+  // Push/pull: 5 cycles + one cycle per BYTE transferred (see pushPullBytes).
+  // The byte count, not the register count, is what the CPU charges: X, Y, U
+  // and D are two bytes each, so PSHS X,Y,U costs 5+6 = 11 cycles, not 8.
+  PSHS: { inh: 5 }, PULS: { inh: 5 }, PSHU: { inh: 5 }, PULU: { inh: 5 },
 };
 
 const PUSH_PULL = { PSHS: true, PULS: true, PSHU: true, PULU: true };
+
+// Register widths for the push/pull byte count.
+const REG_BYTES = {
+  A: 1, B: 1, D: 2, X: 2, Y: 2, U: 2, S: 2, PC: 2, CC: 1, DP: 1,
+};
+
+// PSHS/PULS cost is 5 + bytes transferred.  Returns {bytes} or {error}.
+function pushPullBytes(mnemonic, operand) {
+  const op = operand.trim();
+  if (op === '') {
+    return { error: `${mnemonic} needs a register list` };
+  }
+  const regs = op.split(',').map((s) => s.trim());
+  let bytes = 0;
+  const seen = new Set();
+  for (const r of regs) {
+    if (r === '') return { error: `${mnemonic} with an empty register in "${operand}"` };
+    const up = r.toUpperCase();
+    const w = REG_BYTES[up];
+    if (w === undefined) return { error: `${mnemonic}: unknown register "${r}"` };
+    if (seen.has(up)) return { error: `${mnemonic}: duplicate register "${r}"` };
+    if (up === 'D' && (seen.has('A') || seen.has('B'))) {
+      return { error: `${mnemonic}: D cannot be mixed with A/B` };
+    }
+    if ((up === 'A' || up === 'B') && seen.has('D')) {
+      return { error: `${mnemonic}: A/B cannot be mixed with D` };
+    }
+    seen.add(up);
+    bytes += w;
+  }
+  return { bytes };
+}
 const LEA = { LEAX: true, LEAY: true, LEAS: true, LEAU: true };
 const REG_ONLY = { TFR: true, EXG: true };
 
@@ -191,8 +228,9 @@ function instructionCycles(mnemonic, operand) {
   if (mode === 'rel') return { cycles: spec.rel, mode };
   if (mode === 'inh') {
     if (PUSH_PULL[mnemonic]) {
-      const n = operand === '' ? 0 : operand.split(',').filter((s) => s.trim() !== '').length;
-      return { cycles: 5 + n, mode };
+      const b = pushPullBytes(mnemonic, operand);
+      if (b.error) return { error: b.error };
+      return { cycles: 5 + b.bytes, mode };
     }
     if (spec.inh === undefined) return { error: `${mnemonic} is not an inherent instruction` };
     return { cycles: spec.inh, mode };
@@ -213,6 +251,49 @@ function instructionCycles(mnemonic, operand) {
   const extra = indexedExtra(operand);
   if (extra === null) return { error: `cannot price indexed operand "${operand}" for ${mnemonic}` };
   return { cycles: spec.idx + extra, mode: 'idx' };
+}
+
+// ---------------------------------------------------------------------------
+// Self-test of the timing table itself.
+//
+// The pad blocks in oliv3_ProcessTick are built out of PSHS/PULS pairs, so an
+// off-by-N in the push/pull cost silently re-bases every pad decision.  These
+// assertions pin the values that the pads rely on to the MC6809 rule
+// "5 cycles + 1 per byte", using cases whose cost is independently known.
+// They run on every invocation, before the listing is even opened.
+// ---------------------------------------------------------------------------
+function selfTest() {
+  const cases = [
+    ['NOP', '', 2],
+    ['RTS', '', 5],
+    ['MUL', '', 11],
+    ['TFR', 'D,X', 6],
+    ['LDA', '<$30', 4],
+    ['LDA', ',X', 4],
+    ['LDA', 'B,X', 5],
+    ['LDD', ',X', 5],
+    ['LDD', '>$8000', 6],
+    ['PSHS', 'A', 6],
+    ['PSHS', 'D', 7],
+    ['PSHS', 'X', 7],
+    ['PSHS', 'X,Y,U', 11],
+    ['PULS', 'X,Y,U', 11],
+    ['PULS', 'A,B,CC', 8],
+    ['PSHU', 'Y,U', 9],
+  ];
+  const bad = [];
+  for (const [m, o, want] of cases) {
+    const got = instructionCycles(m, o);
+    if (got.error) bad.push(`${m} ${o}: ${got.error}`);
+    else if (got.cycles !== want) bad.push(`${m} ${o}: ${got.cycles} != ${want}`);
+  }
+  if (bad.length) {
+    console.error('SELF-TEST FAIL (cycle table):');
+    for (const b of bad) console.error('  ' + b);
+    return false;
+  }
+  console.log('self-test: cycle table ok, PSHS X,Y,U = PULS X,Y,U = 11 cycles');
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +537,8 @@ function main() {
   }
 
   const errors = [];
+  if (!selfTest()) return 1;
+
   const { instructions, labels } = parseListing(lstPath);
 
   if (instructions.length === 0) {

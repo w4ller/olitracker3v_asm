@@ -110,10 +110,48 @@ NOTE_KEEP       EQU     $FE     ; ch0/1 noteIdx: keep note/freq/phase, apply fx
 FX_NONE         EQU     $03
 
 ; ---------------------------------------------------------------------------
+; Banked fine-pitch table
+;
+; A 3072-entry table (32 entries per semitone, 2 bytes each = 6144 bytes) is
+; built once at startup inside the 16 KB window that $A7E5 pages into
+; $6000-$9FFF, and is read back on every note-space slide/arpeggio tick.
+;
+; MAME wiring (mo6_map): $6000-$7FFF = TO8_DATA_LO (physical ram+0x2000, page
+; stride 0x4000), $8000-$9FFF = TO8_DATA_HI (physical ram+0x0000, page stride
+; 0x4000), page = reg_ram & 7.  A contiguous run at $8000-$97FF is therefore
+; physically contiguous, and page 6 is never touched by the unbanked player,
+; which runs with page 0 mapped (there $8000-$9FFF is video RAM mirror).
+;
+;   entry[note*32 + fraction] = freqTable[note]
+;                             + floor((freqTable[note+1]-freqTable[note])
+;                                     * fraction / 32)
+;
+; The table is EXACTLY 6144 bytes: notes 0..95, 32 fractions each.  Nothing
+; outside it is ever addressed: note 95 is a flat block (freqTable[96] is the
+; PAUSE slot, never an interpolation anchor), every runtime position is
+; clamped to FINE_BASE..FINE_PMAX = notes 0..95 fraction 0 (see the up/down
+; slide arms in oliv3_ProcessTick), and every arpeggio offset is clamped to
+; 95-note in oliv3_NextRow, so note+offset can never leave notes 0..95.
+;
+;   FINE_BASE        $8000   note  0 fraction  0
+;   FINE_BASE+6143   $97FF   note 95 fraction 31
+;   FINE_PMAX        $97C0   note 95 fraction  0   (slide/arp saturation)
+; ---------------------------------------------------------------------------
+BANK_REG        EQU     $A7E5   ; RAM page register for $6000-$9FFF (0..7)
+FINE_BANK       EQU     6       ; page hosting the fine-pitch table
+FINE_BASE       EQU     $8000   ; table start inside the banked window
+FINE_NOTES      EQU     96      ; notes 0..95 (freqTable[96] is PAUSE)
+FINE_STEP       EQU     64      ; bytes per semitone: 32 entries * 2 bytes
+FINE_PMAX       EQU     FINE_BASE+95*FINE_STEP  ; last position (note 95, frac 0)
+FINE_END        EQU     FINE_BASE+FINE_NOTES*FINE_STEP-1 ; $97FF, last byte
+
+; ---------------------------------------------------------------------------
 ; START
 ; ---------------------------------------------------------------------------
 oliv3_START:
         ORCC    #$50
+
+        LDS     #oliv3_stackTop        ; private stack: see CODE_END below
 
         LDA     #$30
         TFR     A,DP
@@ -326,6 +364,37 @@ oliv3_loopWaves:
         BNE     oliv3_loopWaves
 
 oliv3_wavesDone:
+
+
+; ---------------------------------------------------------------------------
+; 5b. Build the banked fine-pitch table
+;
+; freqPtr is valid from step 4 on, and nothing between here and the first
+; oliv3_ProcessTick reads $6000-$9FFF, so this is the safe window for it.
+; The slide positions are seeded from the startup page so that a slide or an
+; arpeggio on the very first tick can never index an uninitialised address.
+; ---------------------------------------------------------------------------
+        JSR     oliv3_BankSetup         ; map FINE_BANK, remember the old page
+        JSR     oliv3_BuildFineTable
+
+        LDD     #FINE_BASE
+        STD     <oliv3_noteBase0
+        STD     <oliv3_noteBase1
+        STD     <oliv3_noteBase2w
+        STD     <oliv3_slidePtr0
+        STD     <oliv3_slidePtr1
+        STD     <oliv3_slidePtr2w
+
+        ; Arpeggio offset tables: one 3-byte entry per phase (0 = plain note,
+        ; 1 = param>>4, 2 = param&$0F), all three rewritten per record by
+        ; oliv3_NextRow.  There is no 4th entry: the phase steps 0 -> 1 -> 2 ->
+        ; 0 through oliv3_arpNext, so entry 3 can never be indexed.
+        CLR     <oliv3_arpOff0
+        CLR     <oliv3_arpOff1
+        CLR     <oliv3_arpOff2w
+
+        LDA     <oliv3_bankSaved
+        STA     BANK_REG                ; back to the startup page
 
 
 ; ---------------------------------------------------------------------------
@@ -687,315 +756,482 @@ oliv3_divNonZero:
 
 ; ---------------------------------------------------------------------------
 ; ProcessTick
-; Runs once per tick from oliv3_TickBoundary (never inside the sample loop),
-; so it cannot disturb the constant per-sample cycle budget.
-; Applies the two-byte effect of the two wavetable channels (0 and 1) and of
-; channel 2 when it is in wavetable mode.  Channel 2 in PCM-sample mode (and
-; after an OFF) has fxType2w forced to FX_NONE by oliv3_NextRow, so this stage
-; is inert for it.
-; Preserves U (sample counter); X and Y are scratch.
 ;
-;   fxType 0x00 + fxParam 0xXY -> arpeggio: slot = note + (0 | X | Y),
-;                                 freq = freqTable[slot], saturated at 95
-;   fxType 0x01 + fxParam V    -> freq += V
-;   fxType 0x02 + fxParam V    -> freq -= V
-;   anything else              -> no effect
-;   fxType 0x00 + fxParam 0x00 -> no effect; oliv3_NextRow rewrites that pair
-;                                 to fxType 0x03, so the arpeggio stage is
-;                                 never entered with a zero parameter.
+; Runs once per tick (six times per row) from oliv3_TickBoundary, never from
+; inside the sample loop, so it cannot disturb the constant per-sample cycle
+; budget.  It applies one effect per channel: nothing, a note-space slide up,
+; a note-space slide down, or an arpeggio.  The slides and the arpeggio take
+; the new pitch from the banked fine-pitch table built at startup by
+; oliv3_BuildFineTable: a 16-bit *position* in note space
+; (FINE_BASE + note*FINE_STEP + 2*fraction, i.e. already a table address) is
+; advanced, clamped to FINE_BASE..FINE_PMAX, and the 16-bit frequency stored
+; there is the pitch the sample loop plays.
 ;
-; ISOCHRONY - do not "optimise" this routine without re-running
-;   tools/check_cycles_fx06.js
-; ---------------------------------------------------------------------------
+; Arpeggio: pos = noteBase + arpOff[phase]*FINE_STEP, with the phase stepped
+; 0 -> 1 -> 2 -> 0 through oliv3_arpNext.  Ticks per row is 6, i.e. exactly two
+; 3-stage cycles, so every row restarts on phase 0 and the phase index is
+; never greater than 2 (there is no 4th table entry to fall into).
+;
 ; The tick length - and through it the row length - is calibrated in the
 ; exporter (thomsonBin2ch1pcmFx.cpp, calcSamplesPerRow) from a CONSTANT
 ; ProcessTick cost, so every path through this routine must take exactly the
 ; same number of cycles:
 ;
-;       channel 0 block      102 cycles
-;       channel 1 block      102 cycles
-;       channel 2 wavetable  102 cycles
-;       oliv3_ptDone (RTS)     5 cycles
-;       ---------------------------------
-;       oliv3_ProcessTick    311 cycles      <- C_PT in the exporter
+;       pad NOP + bank select ($A7E5 = FINE_BANK)    9 cycles
+;       channel 0 block                             96 cycles
+;       channel 1 block                             96 cycles
+;       channel 2 wavetable block                   96 cycles
+;       bank restore + RTS (oliv3_ptDone)           14 cycles
+;       ------------------------------------------------------
+;       oliv3_ProcessTick                          311 cycles  <- C_PT (exporter)
 ;
-; The three effect paths do different amounts of real work (the arpeggio path
-; is ~25 cycles longer than the "no effect" path), so every cheaper path is
-; padded to the common length with NOPs.  The trailing comment of each block
-; states its running cycle total, and the pads are marked "; pad".
-; tools/check_cycles_fx06.js re-derives all of it from the asm6809 listing and
-; fails unless EVERY path costs exactly 311 cycles.
+; The four effect paths of one channel differ by up to 54 cycles, so each
+; cheaper path jumps into that channel's shared pad run, whose far end is the
+; neediest arm; the arms then fall through into the next channel.  A channel
+; block is therefore laid out as
+;
+;       dispatch (LDA/BEQ/CMPA/BEQ/CMPA/BEQ/BRA)    7..20 cycles, by path
+;       arm                                        52..65 cycles, by path
+;       pad run, entered at a per-path label       62/26/24/22 cycles left
+;       ------------------------------------------------------
+;       every path                                 96 cycles
+;
+; with the pad run
+;
+;       +62 oliv3_ptPadN0   PSHS X,Y,U + PULS X,Y,U (22) + 7 NOPs (14) + 26
+;       +26 oliv3_ptPadU0   1 NOP
+;       +24 oliv3_ptPadA0   1 NOP
+;       +22 oliv3_ptPadD0   PSHS X,Y,U + PULS X,Y,U (22)
+;
+; Every entry point lands on an instruction boundary and none falls between a
+; PSHS and its PULS, so all four paths keep the stack balanced.  A PSHS/PULS
+; pair costs 22 cycles (11 each: 5 + 6 bytes), which is what makes the 22-cycle
+; tail segment a single pair.  tools/check_cycles_fx06.js prices the pairs from
+; their register lists (self-testing 11/11), rebuilds the 216 paths from the
+; asm6809 listing and fails unless every one of them costs exactly 311 cycles.
+;
+; Only this routine moves the bank: the sample loop and NextRow always run on
+; the page the player found at startup, which oliv3_ptDone restores.
 ; ---------------------------------------------------------------------------
 oliv3_ProcessTick:
+        NOP                             ;  2     2   pad (see the budget above)
+        LDA     #FINE_BANK              ;  2     4
+        STA     BANK_REG                ;  5     9   map the fine-table page
+
 
 ; ---- Channel 0 ------------------------------------------------------------
-; arp offset for the current phase: three paths, 27 cycles each
-        LDB     <oliv3_arpPhase0        ;  4     4
-        BEQ     oliv3_arpPh0_0          ;  3     7   phase 0 -> offset 0
-        LDA     <oliv3_fxParam0         ;  4    11
-        CMPB    #$02                    ;  2    13
-        BEQ     oliv3_arpPh2_0          ;  3    16   phase 2 -> offset Y
-        LSRA                            ;  2    18   phase 1 -> offset X
-        LSRA                            ;  2    20
-        LSRA                            ;  2    22
-        LSRA                            ;  2    24
-        BRA     oliv3_arpOff0           ;  3    27
-oliv3_arpPh2_0:                         ;      16
-        ANDA    #$0F                    ;  2    18
-        NOP                             ;  2    20   pad
-        NOP                             ;  2    22   pad
-        NOP                             ;  2    24   pad
-        BRA     oliv3_arpOff0           ;  3    27
-oliv3_arpPh0_0:                         ;       7
-        CLRA                            ;  2     9
-        NOP                             ;  2    11   pad
-        NOP                             ;  2    13   pad
-        NOP                             ;  2    15   pad
-        NOP                             ;  2    17   pad
-        NOP                             ;  2    19   pad
-        NOP                             ;  2    21   pad
-        NOP                             ;  2    23   pad
-        NOP                             ;  2    25   pad
-        NOP                             ;  2    27   pad
-oliv3_arpOff0:                          ;      27
-; slot = tempNote + offset, saturated to 95 (a pause cannot arp): 41 each way
-        ADDA    <oliv3_tempNote0        ;  4    31
-        CMPA    #96                     ;  2    33
-        BHS     oliv3_arpSat0           ;  3    36
-        NOP                             ;  2    38   pad
-        BRA     oliv3_arpSlot0          ;  3    41
-oliv3_arpSat0:                          ;      36
-        LDA     #95                     ;  2    38
-        BRA     oliv3_arpSlot0          ;  3    41
-oliv3_arpSlot0:                         ;      41
-; arp candidate -> Y (23 cycles, once per tick and per channel)
-        TFR     A,B                     ;  6    47
-        LSLB                            ;  2    49   slot*2 (slot <= 95 -> < 256)
-        LDX     <oliv3_freqPtr          ;  6    55
-        ABX                             ;  3    58
-        LDY     ,X                      ;  6    64
-; fx dispatch - arm entries: 71 (arp), 76 (down), 81 (up), 84 (no effect)
-        LDA     <oliv3_fxType0          ;  4    68
-        BEQ     oliv3_fxArp0            ;  3    71
-        CMPA    #$02                    ;  2    73
-        BEQ     oliv3_fxDown0           ;  3    76
-        CMPA    #$01                    ;  2    78
-        BEQ     oliv3_fxUp0             ;  3    81
-        BRA     oliv3_fxNone0           ;  3    84
-; every arm below reaches oliv3_ptCommit0 at 97
-oliv3_fxDown0:                          ;      76
-        LDD     >oliv3_freq0            ;  6    82
-        SUBB    <oliv3_fxParam0         ;  4    86   16-bit -= 8-bit unsigned
-        SBCA    #0                      ;  2    88
-        NOP                             ;  2    90   pad
-        NOP                             ;  2    92   pad
-        NOP                             ;  2    94   pad
-        BRA     oliv3_ptCommit0         ;  3    97
-oliv3_fxUp0:                            ;      81
-        LDD     <oliv3_freq0            ;  5    86
-        ADDB    <oliv3_fxParam0         ;  4    90   16-bit += 8-bit unsigned
-        ADCA    #0                      ;  2    92
-        NOP                             ;  2    94   pad
-        BRA     oliv3_ptCommit0         ;  3    97
-oliv3_fxNone0:                          ;      84
-        LDD     >oliv3_freq0            ;  6    90   no effect: re-store freq
-        NOP                             ;  2    92   pad
-        NOP                             ;  2    94   pad
-        BRA     oliv3_ptCommit0         ;  3    97
-oliv3_fxArp0:                           ;      71
-        LDB     <oliv3_arpPhase0        ;  4    75   advance 0 -> 1 -> 2 -> 0
-        LDX     #oliv3_arpNext          ;  3    78
-        ABX                             ;  3    81
-        LDA     ,X                      ;  4    85
-        STA     <oliv3_arpPhase0        ;  4    89
-        TFR     Y,D                     ;  6    95   arp REPLACES the frequency
-        NOP                             ;  2    97   pad
-oliv3_ptCommit0:                        ;      97
-        STD     <oliv3_freq0            ;  5   102
+        LDA     <oliv3_fxType0          ;  4        4
+        BEQ     oliv3_ptArp0            ;  3        7   FX_ARP
+        CMPA    #$02                    ;  2        9
+        BEQ     oliv3_ptDown0           ;  3       12   FX_DOWN
+        CMPA    #$01                    ;  2       14
+        BEQ     oliv3_ptUp0             ;  3       17   FX_UP
+        BRA     oliv3_ptNone0           ;  3       20   FX_NONE
+
+
+oliv3_ptNone0:
+        ; No effect: the frequency keeps whatever it holds - a plain note's
+        ; freqTable value, or the pitch the last slide left behind.  The
+        ; value no-op but part of the isochrony budget, and it is what keeps a
+        ; ch2 PCM sample rate alive (see the channel 2 block).
+        LDD     >oliv3_freq0            ;  6       26
+        STD     <oliv3_freq0            ;  5       31
+        BRA     oliv3_ptPadN0           ;  3       34
+
+oliv3_ptUp0:
+        ; pos += 2*fxParam, clamped at FINE_PMAX (note 95, fraction 0): the
+        ; table ends there, so a slide can never walk into the PAUSE note.
+        LDB     <oliv3_fxParam0         ;  4       21
+        CLRA                            ;  2       23
+        LSLB                            ;  2       25
+        ROLA                            ;  2       27   D = 2*param (<= 510)
+        ADDD    <oliv3_slidePtr0        ;  6       33
+        CMPD    #FINE_PMAX              ;  4       37
+        BLS     oliv3_ptUpOk0           ;  3       40
+        LDD     #FINE_PMAX              ;  3       43
+        BRA     oliv3_ptUpSt0           ;  3       46
+oliv3_ptUpOk0:
+        NOP                             ;  2       42   pad
+        NOP                             ;  2       44   pad
+        NOP                             ;  2       46   pad
+oliv3_ptUpSt0:
+        STD     <oliv3_slidePtr0        ;  5       51
+        TFR     D,X                     ;  6       57
+        LDD     ,X                      ;  5       62   banked table read
+        STD     <oliv3_freq0            ;  5       67
+        BRA     oliv3_ptPadU0           ;  3       70
+
+oliv3_ptDown0:
+        ; pos -= 2*fxParam, clamped at FINE_BASE (note 0).  FINE_BASE is $8000,
+        ; so wrapped below note 0 is simply A < $80 after the subtract.
+        LDB     <oliv3_fxParam0         ;  4       16
+        CLRA                            ;  2       18
+        LSLB                            ;  2       20
+        ROLA                            ;  2       22   D = 2*param (<= 510)
+        STD     <oliv3_slideStep        ;  5       27
+        LDD     <oliv3_slidePtr0        ;  5       32
+        SUBD    >oliv3_slideStep        ;  7       39
+        CMPA    #$80                    ;  2       41
+        BHS     oliv3_ptDnOk0           ;  3       44
+        LDD     #FINE_BASE              ;  3       47
+        BRA     oliv3_ptDnSt0           ;  3       50
+oliv3_ptDnOk0:
+        NOP                             ;  2       46   pad
+        NOP                             ;  2       48   pad
+        NOP                             ;  2       50   pad
+oliv3_ptDnSt0:
+        STD     <oliv3_slidePtr0        ;  5       55
+        TFR     D,X                     ;  6       61
+        LDD     ,X                      ;  5       66   banked table read
+        STD     <oliv3_freq0            ;  5       71
+        BRA     oliv3_ptPadD0           ;  3       74
+
+oliv3_ptArp0:
+        ; Arpeggio: pos = noteBase + off*FINE_STEP.  The three offsets of the
+        ; current phase live in the channel's 3-byte arpOff table
+        ; (0, param>>4, param&$0F), both nibbles already clamped to 95-note by
+        ; oliv3_NextRow, so the hot path only indexes it.
+        ; The phase steps through oliv3_arpNext (1,2,0): a 3-entry table, so
+        ; phase 3 cannot be produced and the 4th offset entry is gone.
+        LDB     <oliv3_arpPhase0        ;  4       11
+        LDX     #oliv3_arpOff0          ;  3       14
+        ABX                             ;  3       17
+        LDA     ,X                      ;  4       21   offset for this phase
+        LDX     #oliv3_arpNext          ;  3       24
+        LDB     B,X                     ;  5       29   0 -> 1 -> 2 -> 0
+        STB     <oliv3_arpPhase0        ;  4       33
+        LDB     #FINE_STEP              ;  2       35
+        MUL                             ; 11       46   D = off*FINE_STEP
+        ADDD    >oliv3_noteBase0        ;  7       53
+        TFR     D,X                     ;  6       59
+        LDD     ,X                      ;  5       64   banked table read
+        STD     <oliv3_freq0            ;  5       69   arp REPLACES the frequency
+        BRA     oliv3_ptPadA0           ;  3       72
+
+; ---- Channel 0 isochrony pads ---------------------------------------------
+; One shared run: each of the four paths enters at its own label and all four
+; leave at oliv3_ptPadEnd0, which is channel 1's dispatch.  The residual at
+; each entry point is what the arms above leave of the 96-cycle budget:
+;
+;       +62 at oliv3_ptPadN0   (none arm ends at 34)
+;       +26 at oliv3_ptPadU0   (up   arm ends at 70)
+;       +24 at oliv3_ptPadA0   (arp  arm ends at 72)
+;       +22 at oliv3_ptPadD0   (down arm ends at 74)
+;
+; and the segments between them are 36 (pair + 7 NOPs), 2, 2 and 22 (one
+; pair), i.e. 62 = 22+14+2+2+22.  A PSHS/PULS pair costs 22 cycles (11 each),
+; and no entry point lands between a PSHS and its PULS, so every path returns
+; with the stack exactly as it found it.
+oliv3_ptPadN0:                         ; +62
+        PSHS    X,Y,U                   ; 11       45
+        PULS    X,Y,U                   ; 11       56
+        NOP                             ;  2       58
+        NOP                             ;  2       60
+        NOP                             ;  2       62
+        NOP                             ;  2       64
+        NOP                             ;  2       66
+        NOP                             ;  2       68
+        NOP                             ;  2       70
+oliv3_ptPadU0:                         ; +26
+        NOP                             ;  2       72
+oliv3_ptPadA0:                         ; +24
+        NOP                             ;  2       74
+oliv3_ptPadD0:                         ; +22
+        PSHS    X,Y,U                   ; 11       85
+        PULS    X,Y,U                   ; 11       96
+oliv3_ptPadEnd0:
 
 ; ---- Channel 1 ------------------------------------------------------------
-; arp offset for the current phase: three paths, 27 cycles each
-        LDB     <oliv3_arpPhase1        ;  4     4
-        BEQ     oliv3_arpPh0_1          ;  3     7   phase 0 -> offset 0
-        LDA     <oliv3_fxParam1         ;  4    11
-        CMPB    #$02                    ;  2    13
-        BEQ     oliv3_arpPh2_1          ;  3    16   phase 2 -> offset Y
-        LSRA                            ;  2    18   phase 1 -> offset X
-        LSRA                            ;  2    20
-        LSRA                            ;  2    22
-        LSRA                            ;  2    24
-        BRA     oliv3_arpOff1           ;  3    27
-oliv3_arpPh2_1:                         ;      16
-        ANDA    #$0F                    ;  2    18
-        NOP                             ;  2    20   pad
-        NOP                             ;  2    22   pad
-        NOP                             ;  2    24   pad
-        BRA     oliv3_arpOff1           ;  3    27
-oliv3_arpPh0_1:                         ;       7
-        CLRA                            ;  2     9
-        NOP                             ;  2    11   pad
-        NOP                             ;  2    13   pad
-        NOP                             ;  2    15   pad
-        NOP                             ;  2    17   pad
-        NOP                             ;  2    19   pad
-        NOP                             ;  2    21   pad
-        NOP                             ;  2    23   pad
-        NOP                             ;  2    25   pad
-        NOP                             ;  2    27   pad
-oliv3_arpOff1:                          ;      27
-; slot = tempNote + offset, saturated to 95 (a pause cannot arp): 41 each way
-        ADDA    <oliv3_tempNote1        ;  4    31
-        CMPA    #96                     ;  2    33
-        BHS     oliv3_arpSat1           ;  3    36
-        NOP                             ;  2    38   pad
-        BRA     oliv3_arpSlot1          ;  3    41
-oliv3_arpSat1:                          ;      36
-        LDA     #95                     ;  2    38
-        BRA     oliv3_arpSlot1          ;  3    41
-oliv3_arpSlot1:                         ;      41
-; arp candidate -> Y (23 cycles, once per tick and per channel)
-        TFR     A,B                     ;  6    47
-        LSLB                            ;  2    49   slot*2 (slot <= 95 -> < 256)
-        LDX     <oliv3_freqPtr          ;  6    55
-        ABX                             ;  3    58
-        LDY     ,X                      ;  6    64
-; fx dispatch - arm entries: 71 (arp), 76 (down), 81 (up), 84 (no effect)
-        LDA     <oliv3_fxType1          ;  4    68
-        BEQ     oliv3_fxArp1            ;  3    71
-        CMPA    #$02                    ;  2    73
-        BEQ     oliv3_fxDown1           ;  3    76
-        CMPA    #$01                    ;  2    78
-        BEQ     oliv3_fxUp1             ;  3    81
-        BRA     oliv3_fxNone1           ;  3    84
-; every arm below reaches oliv3_ptCommit1 at 97
-oliv3_fxDown1:                          ;      76
-        LDD     >oliv3_freq1            ;  6    82
-        SUBB    <oliv3_fxParam1         ;  4    86   16-bit -= 8-bit unsigned
-        SBCA    #0                      ;  2    88
-        NOP                             ;  2    90   pad
-        NOP                             ;  2    92   pad
-        NOP                             ;  2    94   pad
-        BRA     oliv3_ptCommit1         ;  3    97
-oliv3_fxUp1:                            ;      81
-        LDD     <oliv3_freq1            ;  5    86
-        ADDB    <oliv3_fxParam1         ;  4    90   16-bit += 8-bit unsigned
-        ADCA    #0                      ;  2    92
-        NOP                             ;  2    94   pad
-        BRA     oliv3_ptCommit1         ;  3    97
-oliv3_fxNone1:                          ;      84
-        LDD     >oliv3_freq1            ;  6    90   no effect: re-store freq
-        NOP                             ;  2    92   pad
-        NOP                             ;  2    94   pad
-        BRA     oliv3_ptCommit1         ;  3    97
-oliv3_fxArp1:                           ;      71
-        LDB     <oliv3_arpPhase1        ;  4    75   advance 0 -> 1 -> 2 -> 0
-        LDX     #oliv3_arpNext          ;  3    78
-        ABX                             ;  3    81
-        LDA     ,X                      ;  4    85
-        STA     <oliv3_arpPhase1        ;  4    89
-        TFR     Y,D                     ;  6    95   arp REPLACES the frequency
-        NOP                             ;  2    97   pad
-oliv3_ptCommit1:                        ;      97
-        STD     <oliv3_freq1            ;  5   102
+        LDA     <oliv3_fxType1          ;  4        4
+        BEQ     oliv3_ptArp1            ;  3        7   FX_ARP
+        CMPA    #$02                    ;  2        9
+        BEQ     oliv3_ptDown1           ;  3       12   FX_DOWN
+        CMPA    #$01                    ;  2       14
+        BEQ     oliv3_ptUp1             ;  3       17   FX_UP
+        BRA     oliv3_ptNone1           ;  3       20   FX_NONE
 
-; ---- Channel 2 (wavetable path only) --------------------------------------
-; Verbatim mirror of the channel 1 block.  Only the wavetable path of channel 2
-; reads these variables: oliv3_NextRow forces fxType2w = FX_NONE while channel 2
-; is a PCM sample or OFF, so this block then degenerates to a read-and-restore
-; of freq2w and touches nothing else.
-; arp offset for the current phase: three paths, 27 cycles each
-        LDB     <oliv3_arpPhase2w       ;  4     4
-        BEQ     oliv3_arpPh0_2w         ;  3     7   phase 0 -> offset 0
-        LDA     <oliv3_fxParam2w        ;  4    11
-        CMPB    #$02                    ;  2    13
-        BEQ     oliv3_arpPh2_2w         ;  3    16   phase 2 -> offset Y
-        LSRA                            ;  2    18   phase 1 -> offset X
-        LSRA                            ;  2    20
-        LSRA                            ;  2    22
-        LSRA                            ;  2    24
-        BRA     oliv3_arpOff2w          ;  3    27
-oliv3_arpPh2_2w:                        ;      16
-        ANDA    #$0F                    ;  2    18
-        NOP                             ;  2    20   pad
-        NOP                             ;  2    22   pad
-        NOP                             ;  2    24   pad
-        BRA     oliv3_arpOff2w          ;  3    27
-oliv3_arpPh0_2w:                        ;       7
-        CLRA                            ;  2     9
-        NOP                             ;  2    11   pad
-        NOP                             ;  2    13   pad
-        NOP                             ;  2    15   pad
-        NOP                             ;  2    17   pad
-        NOP                             ;  2    19   pad
-        NOP                             ;  2    21   pad
-        NOP                             ;  2    23   pad
-        NOP                             ;  2    25   pad
-        NOP                             ;  2    27   pad
-oliv3_arpOff2w:                         ;      27
-; slot = tempNote + offset, saturated to 95 (a pause cannot arp): 41 each way
-        ADDA    <oliv3_tempNote2w       ;  4    31
-        CMPA    #96                     ;  2    33
-        BHS     oliv3_arpSat2w          ;  3    36
-        NOP                             ;  2    38   pad
-        BRA     oliv3_arpSlot2w         ;  3    41
-oliv3_arpSat2w:                         ;      36
-        LDA     #95                     ;  2    38
-        BRA     oliv3_arpSlot2w         ;  3    41
-oliv3_arpSlot2w:                        ;      41
-; arp candidate -> Y (23 cycles, once per tick and per channel)
-        TFR     A,B                     ;  6    47
-        LSLB                            ;  2    49   slot*2 (slot <= 95 -> < 256)
-        LDX     <oliv3_freqPtr          ;  6    55
-        ABX                             ;  3    58
-        LDY     ,X                      ;  6    64
-; fx dispatch - arm entries: 71 (arp), 76 (down), 81 (up), 84 (no effect)
-        LDA     <oliv3_fxType2w         ;  4    68
-        BEQ     oliv3_fxArp2w           ;  3    71
-        CMPA    #$02                    ;  2    73
-        BEQ     oliv3_fxDown2w          ;  3    76
-        CMPA    #$01                    ;  2    78
-        BEQ     oliv3_fxUp2w            ;  3    81
-        BRA     oliv3_fxNone2w          ;  3    84
-; every arm below reaches oliv3_ptCommit2w at 97
-oliv3_fxDown2w:                         ;      76
-        LDD     >oliv3_freq2w           ;  6    82
-        SUBB    <oliv3_fxParam2w        ;  4    86   16-bit -= 8-bit unsigned
-        SBCA    #0                      ;  2    88
-        NOP                             ;  2    90   pad
-        NOP                             ;  2    92   pad
-        NOP                             ;  2    94   pad
-        BRA     oliv3_ptCommit2w        ;  3    97
-oliv3_fxUp2w:                           ;      81
-        LDD     <oliv3_freq2w           ;  5    86
-        ADDB    <oliv3_fxParam2w        ;  4    90   16-bit += 8-bit unsigned
-        ADCA    #0                      ;  2    92
-        NOP                             ;  2    94   pad
-        BRA     oliv3_ptCommit2w        ;  3    97
-oliv3_fxNone2w:                         ;      84
-        LDD     >oliv3_freq2w           ;  6    90   no effect: re-store freq
-        NOP                             ;  2    92   pad
-        NOP                             ;  2    94   pad
-        BRA     oliv3_ptCommit2w        ;  3    97
-oliv3_fxArp2w:                          ;      71
-        LDB     <oliv3_arpPhase2w       ;  4    75   advance 0 -> 1 -> 2 -> 0
-        LDX     #oliv3_arpNext          ;  3    78
-        ABX                             ;  3    81
-        LDA     ,X                      ;  4    85
-        STA     <oliv3_arpPhase2w       ;  4    89
-        TFR     Y,D                     ;  6    95   arp REPLACES the frequency
-        NOP                             ;  2    97   pad
-oliv3_ptCommit2w:                       ;      97
-        STD     <oliv3_freq2w           ;  5   102
 
+oliv3_ptNone1:
+        ; No effect: the frequency keeps whatever it holds - a plain note's
+        ; freqTable value, or the pitch the last slide left behind.  The
+        ; value no-op but part of the isochrony budget, and it is what keeps a
+        ; ch2 PCM sample rate alive (see the channel 2 block).
+        LDD     >oliv3_freq1            ;  6       26
+        STD     <oliv3_freq1            ;  5       31
+        BRA     oliv3_ptPadN1           ;  3       34
+
+oliv3_ptUp1:
+        ; pos += 2*fxParam, clamped at FINE_PMAX (note 95, fraction 0): the
+        ; table ends there, so a slide can never walk into the PAUSE note.
+        LDB     <oliv3_fxParam1         ;  4       21
+        CLRA                            ;  2       23
+        LSLB                            ;  2       25
+        ROLA                            ;  2       27   D = 2*param (<= 510)
+        ADDD    <oliv3_slidePtr1        ;  6       33
+        CMPD    #FINE_PMAX              ;  4       37
+        BLS     oliv3_ptUpOk1           ;  3       40
+        LDD     #FINE_PMAX              ;  3       43
+        BRA     oliv3_ptUpSt1           ;  3       46
+oliv3_ptUpOk1:
+        NOP                             ;  2       42   pad
+        NOP                             ;  2       44   pad
+        NOP                             ;  2       46   pad
+oliv3_ptUpSt1:
+        STD     <oliv3_slidePtr1        ;  5       51
+        TFR     D,X                     ;  6       57
+        LDD     ,X                      ;  5       62   banked table read
+        STD     <oliv3_freq1            ;  5       67
+        BRA     oliv3_ptPadU1           ;  3       70
+
+oliv3_ptDown1:
+        ; pos -= 2*fxParam, clamped at FINE_BASE (note 0).  FINE_BASE is $8000,
+        ; so wrapped below note 0 is simply A < $80 after the subtract.
+        LDB     <oliv3_fxParam1         ;  4       16
+        CLRA                            ;  2       18
+        LSLB                            ;  2       20
+        ROLA                            ;  2       22   D = 2*param (<= 510)
+        STD     <oliv3_slideStep        ;  5       27
+        LDD     <oliv3_slidePtr1        ;  5       32
+        SUBD    >oliv3_slideStep        ;  7       39
+        CMPA    #$80                    ;  2       41
+        BHS     oliv3_ptDnOk1           ;  3       44
+        LDD     #FINE_BASE              ;  3       47
+        BRA     oliv3_ptDnSt1           ;  3       50
+oliv3_ptDnOk1:
+        NOP                             ;  2       46   pad
+        NOP                             ;  2       48   pad
+        NOP                             ;  2       50   pad
+oliv3_ptDnSt1:
+        STD     <oliv3_slidePtr1        ;  5       55
+        TFR     D,X                     ;  6       61
+        LDD     ,X                      ;  5       66   banked table read
+        STD     <oliv3_freq1            ;  5       71
+        BRA     oliv3_ptPadD1           ;  3       74
+
+oliv3_ptArp1:
+        ; Arpeggio: see the channel 0 arm.  3-byte offset table, both nibbles
+        ; clamped by oliv3_NextRow, phase stepped through oliv3_arpNext
+        ; (1,2,0) so phase 3 cannot be produced.
+        LDB     <oliv3_arpPhase1        ;  4       11
+        LDX     #oliv3_arpOff1          ;  3       14
+        ABX                             ;  3       17
+        LDA     ,X                      ;  4       21   offset for this phase
+        LDX     #oliv3_arpNext          ;  3       24
+        LDB     B,X                     ;  5       29   0 -> 1 -> 2 -> 0
+        STB     <oliv3_arpPhase1        ;  4       33
+        LDB     #FINE_STEP              ;  2       35
+        MUL                             ; 11       46   D = off*FINE_STEP
+        ADDD    >oliv3_noteBase1        ;  7       53
+        TFR     D,X                     ;  6       59
+        LDD     ,X                      ;  5       64   banked table read
+        STD     <oliv3_freq1            ;  5       69   arp REPLACES the frequency
+        BRA     oliv3_ptPadA1           ;  3       72
+
+; ---- Channel 1 isochrony pads ---------------------------------------------
+; Same shared run as channel 0 (see the residuals there); all four paths leave
+; at oliv3_ptPadEnd1, which is the channel 2 dispatch.
+oliv3_ptPadN1:                         ; +62
+        PSHS    X,Y,U                   ; 11       45
+        PULS    X,Y,U                   ; 11       56
+        NOP                             ;  2       58
+        NOP                             ;  2       60
+        NOP                             ;  2       62
+        NOP                             ;  2       64
+        NOP                             ;  2       66
+        NOP                             ;  2       68
+        NOP                             ;  2       70
+oliv3_ptPadU1:                         ; +26
+        NOP                             ;  2       72
+oliv3_ptPadA1:                         ; +24
+        NOP                             ;  2       74
+oliv3_ptPadD1:                         ; +22
+        PSHS    X,Y,U                   ; 11       85
+        PULS    X,Y,U                   ; 11       96
+oliv3_ptPadEnd1:
+
+; ---- Channel 2 wavetable path ---------------------------------------------
+; fxType2w is FX_NONE whenever ch2 runs a PCM sample or is OFF, so the
+; no-effect path above is what keeps a sample rate alive here.
+        LDA     <oliv3_fxType2w          ;  4        4
+        BEQ     oliv3_ptArp2w            ;  3        7   FX_ARP
+        CMPA    #$02                    ;  2        9
+        BEQ     oliv3_ptDown2w           ;  3       12   FX_DOWN
+        CMPA    #$01                    ;  2       14
+        BEQ     oliv3_ptUp2w             ;  3       17   FX_UP
+        BRA     oliv3_ptNone2w           ;  3       20   FX_NONE
+
+
+oliv3_ptNone2w:
+        ; No effect: the frequency keeps whatever it holds - a plain note's
+        ; freqTable value, or the pitch the last slide left behind.  The
+        ; value no-op but part of the isochrony budget, and it is what keeps a
+        ; ch2 PCM sample rate alive (see the channel 2 block).
+        LDD     >oliv3_freq2w            ;  6       26
+        STD     <oliv3_freq2w            ;  5       31
+        BRA     oliv3_ptPadN2w           ;  3       34
+
+oliv3_ptUp2w:
+        ; pos += 2*fxParam, clamped at FINE_PMAX (note 95, fraction 0): the
+        ; table ends there, so a slide can never walk into the PAUSE note.
+        LDB     <oliv3_fxParam2w        ;  4       21
+        CLRA                            ;  2       23
+        LSLB                            ;  2       25
+        ROLA                            ;  2       27   D = 2*param (<= 510)
+        ADDD    <oliv3_slidePtr2w       ;  6       33
+        CMPD    #FINE_PMAX              ;  4       37
+        BLS     oliv3_ptUpOk2w          ;  3       40
+        LDD     #FINE_PMAX              ;  3       43
+        BRA     oliv3_ptUpSt2w          ;  3       46
+oliv3_ptUpOk2w:
+        NOP                             ;  2       42   pad
+        NOP                             ;  2       44   pad
+        NOP                             ;  2       46   pad
+oliv3_ptUpSt2w:
+        STD     <oliv3_slidePtr2w       ;  5       51
+        TFR     D,X                     ;  6       57
+        LDD     ,X                      ;  5       62   banked table read
+        STD     <oliv3_freq2w           ;  5       67
+        BRA     oliv3_ptPadU2w          ;  3       70
+
+oliv3_ptDown2w:
+        ; pos -= 2*fxParam, clamped at FINE_BASE (note 0).  FINE_BASE is $8000,
+        ; so wrapped below note 0 is simply A < $80 after the subtract.
+        LDB     <oliv3_fxParam2w        ;  4       16
+        CLRA                            ;  2       18
+        LSLB                            ;  2       20
+        ROLA                            ;  2       22   D = 2*param (<= 510)
+        STD     <oliv3_slideStep        ;  5       27
+        LDD     <oliv3_slidePtr2w       ;  5       32
+        SUBD    >oliv3_slideStep        ;  7       39
+        CMPA    #$80                    ;  2       41
+        BHS     oliv3_ptDnOk2w          ;  3       44
+        LDD     #FINE_BASE              ;  3       47
+        BRA     oliv3_ptDnSt2w          ;  3       50
+oliv3_ptDnOk2w:
+        NOP                             ;  2       46   pad
+        NOP                             ;  2       48   pad
+        NOP                             ;  2       50   pad
+oliv3_ptDnSt2w:
+        STD     <oliv3_slidePtr2w       ;  5       55
+        TFR     D,X                     ;  6       61
+        LDD     ,X                      ;  5       66   banked table read
+        STD     <oliv3_freq2w           ;  5       71
+        BRA     oliv3_ptPadD2w          ;  3       74
+
+oliv3_ptArp2w:
+        ; Arpeggio: see the channel 0 arm.  3-byte offset table, both nibbles
+        ; clamped by oliv3_NextRow, phase stepped through oliv3_arpNext
+        ; (1,2,0) so phase 3 cannot be produced.
+        LDB     <oliv3_arpPhase2w       ;  4       11
+        LDX     #oliv3_arpOff2w         ;  3       14
+        ABX                             ;  3       17
+        LDA     ,X                      ;  4       21   offset for this phase
+        LDX     #oliv3_arpNext          ;  3       24
+        LDB     B,X                     ;  5       29   0 -> 1 -> 2 -> 0
+        STB     <oliv3_arpPhase2w       ;  4       33
+        LDB     #FINE_STEP              ;  2       35
+        MUL                             ; 11       46   D = off*FINE_STEP
+        ADDD    >oliv3_noteBase2w       ;  7       53
+        TFR     D,X                     ;  6       59
+        LDD     ,X                      ;  5       64   banked table read
+        STD     <oliv3_freq2w           ;  5       69   arp REPLACES the frequency
+        BRA     oliv3_ptPadA2w          ;  3       72
+
+; ---- Channel 2 (wavetable path) isochrony pads ----------------------------
+; Same shared run as channel 0; all four paths leave at oliv3_ptPadEnd2w,
+; which is oliv3_ptDone.
+oliv3_ptPadN2w:                        ; +62
+        PSHS    X,Y,U                   ; 11       45
+        PULS    X,Y,U                   ; 11       56
+        NOP                             ;  2       58
+        NOP                             ;  2       60
+        NOP                             ;  2       62
+        NOP                             ;  2       64
+        NOP                             ;  2       66
+        NOP                             ;  2       68
+        NOP                             ;  2       70
+oliv3_ptPadU2w:                        ; +26
+        NOP                             ;  2       72
+oliv3_ptPadA2w:                        ; +24
+        NOP                             ;  2       74
+oliv3_ptPadD2w:                        ; +22
+        PSHS    X,Y,U                   ; 11       85
+        PULS    X,Y,U                   ; 11       96
+oliv3_ptPadEnd2w:
+; ---- restore the page the player started with -----------------------------
+; Single exit path: every channel block above falls through to here.
 oliv3_ptDone:
+        LDA     <oliv3_bankSaved        ;  4   301   page found at startup
+        STA     BANK_REG                ;  5   306
         RTS                             ;  5   311
 
 ; ---------------------------------------------------------------------------
-; arpNext - successor of oliv3_arpPhase0/1 (0 -> 1 -> 2 -> 0).  Ticks per row
-; is 6, i.e. exactly two 3-stage cycles, so every row restarts on phase 0.
+; arpNext - successor of oliv3_arpPhase0/1/2w (0 -> 1 -> 2 -> 0).  Ticks per
+; row is 6, i.e. exactly two 3-stage cycles, so every row restarts on phase 0.
+; It is a 3-entry table on purpose: the old INCA/ANDA #$03 pair could produce
+; phase 3 and needed a 4th (always zero) entry in each arpOff table.
 ; ---------------------------------------------------------------------------
 oliv3_arpNext:
         FCB     1, 2, 0
+
+
+; ---------------------------------------------------------------------------
+; oliv3_ArpOffsets
+;
+; Fills one 3-byte arpeggio offset table for the fine-pitch table:
+;
+;       table[0] = 0                    phase 0: the plain note
+;       table[1] = min(param>>4, lim)   phase 1: the high nibble
+;       table[2] = min(param&$0F, lim)  phase 2: the low nibble
+;       lim      = max(0, 95 - note)
+;
+; The clamp is what makes the 6144-byte table sufficient: ProcessTick computes
+; noteBase + off*FINE_STEP, so capping off at 95-note keeps every arpeggio
+; address inside notes 0..95.  A PAUSE note (96) yields lim = 0, i.e. the
+; arpeggio stays on the clamped note base - the same pitch the v0x06
+; freqTable[min(note+off,95)] lookup produced.
+;
+; in:  A = fxParam, B = base note (0..96), X = the 3-byte table
+; out: table filled; A, B and the condition codes are scratch
+; preserves X and U (U is the sample counter in the main loop, X the pattern
+; pointer at every call site in oliv3_NextRow).
+; ---------------------------------------------------------------------------
+oliv3_ArpOffsets:
+        PSHS    X,U,A,B                 ;  11   [,S=A] [1,S=B] [2,S=X] [4,S=U]
+        TFR     X,U                     ;  6   U = table
+
+        ; ---- lim = max(0, 95 - note) -------------------------------------
+        ; Parked in table[0] while the two nibbles are clamped, then cleared:
+        ; table[0] is the phase-0 offset, i.e. the plain note.
+        LDB     #FINE_NOTES-1           ;  2
+        SUBB    1,S                     ;  4   1,S = B (the note)
+        BPL     oliv3_aoLim1            ;  3
+        CLRB                            ;  2   note > 95 (PAUSE) -> no offset
+oliv3_aoLim1:
+        STB     ,U                      ;  4
+
+        ; ---- entry 1 = min(param>>4, lim) ---------------------------------
+        LDA     ,S                      ;  4   ,S = A (the parameter)
+        LSRA                            ;  2
+        LSRA                            ;  2
+        LSRA                            ;  2
+        LSRA                            ;  2
+        CMPA    ,U                      ;  4   A - lim: BLO when A < lim
+        BLO     oliv3_aoHi              ;  3
+        LDA     ,U                      ;  4
+oliv3_aoHi:
+        STA     1,U                     ;  4
+
+        ; ---- entry 2 = min(param&$0F, lim) --------------------------------
+        LDB     ,S                      ;  4
+        ANDB    #$0F                    ;  2
+        CMPB    ,U                      ;  4
+        BLO     oliv3_aoLo              ;  3
+        LDB     ,U                      ;  4
+oliv3_aoLo:
+        STB     2,U                     ;  4
+        CLR     ,U                      ;  6   phase 0 is always the plain note
+        PULS    A,B,U,X,PC              ;  12
 
 
 ; ---------------------------------------------------------------------------
@@ -1282,6 +1518,23 @@ oliv3_NextRow:
 oliv3_noteReady0:
         STA     <oliv3_tempNote0        ; new note (arp base for ProcessTick)
         CLR     <oliv3_keepNote0
+        ; Note base address in the banked fine table: FINE_BASE + note*FINE_STEP
+        ; (A = note -> D = 0..6080), saturated at FINE_PMAX.  This is both the
+        ; arpeggio base and the slide position a new note re-triggers from.
+        ; The PAUSE note (96) would land one block past the last entry ($9800),
+        ; which the 6144-byte table does not have: it clamps like any other
+        ; overshoot, so an arpeggio on a PAUSE row plays note 95 - exactly what
+        ; the old freqTable[min(note+off,95)] lookup did.  Clobbers A/B; X (the
+        ; record pointer) and the DP note byte are left alone.
+        LDB     #FINE_STEP
+        MUL
+        ADDD    #FINE_BASE
+        CMPD    #FINE_PMAX
+        BLS     oliv3_nbOk0
+        LDD     #FINE_PMAX
+oliv3_nbOk0:
+        STD     <oliv3_noteBase0
+        STD     <oliv3_slidePtr0        ; new note -> slide position re-triggers
 
 oliv3_noteDone0:
         LDB     ,X+
@@ -1301,6 +1554,20 @@ oliv3_noteDone0:
 oliv3_fxOk0:
         STB     <oliv3_fxType0
         STA     <oliv3_fxParam0
+        ; Arpeggio offsets for the fine table: recomputed on every record that
+        ; carries FX_ARP, from THIS record's parameter and the channel's
+        ; CURRENT base note, and both nibbles clamped to 95-note (see
+        ; oliv3_ArpOffsets).  A new note therefore re-clamps an arpeggio whose
+        ; effect memory continues, while a keep/volume row (same tempNote0)
+        ; recomputes the identical table and never rebases the note.
+        TSTB
+        BNE     oliv3_fxOffDone0
+        PSHS    X                       ; X = the record pointer at this point
+        LDB     <oliv3_tempNote0
+        LDX     #oliv3_arpOff0
+        JSR     oliv3_ArpOffsets        ; in: A = param, B = note, X = table
+        PULS    X
+oliv3_fxOffDone0:
 
         LDB     ,X+                     ; repeat (offset 5, read LAST)
         STB     <oliv3_repeatCnt0
@@ -1365,6 +1632,15 @@ oliv3_doneCh0:
 oliv3_noteReady1:
         STA     <oliv3_tempNote1        ; new note (arp base for ProcessTick)
         CLR     <oliv3_keepNote1
+        LDB     #FINE_STEP              ; note base / slide re-trigger (ch0 above)
+        MUL
+        ADDD    #FINE_BASE
+        CMPD    #FINE_PMAX              ; PAUSE note 96 saturates, see ch0
+        BLS     oliv3_nbOk1
+        LDD     #FINE_PMAX
+oliv3_nbOk1:
+        STD     <oliv3_noteBase1
+        STD     <oliv3_slidePtr1
 
 oliv3_noteDone1:
         LDB     ,X+
@@ -1382,6 +1658,14 @@ oliv3_noteDone1:
 oliv3_fxOk1:
         STB     <oliv3_fxType1
         STA     <oliv3_fxParam1
+        TSTB                            ; arp offsets, clamped (see channel 0)
+        BNE     oliv3_fxOffDone1
+        PSHS    X
+        LDB     <oliv3_tempNote1
+        LDX     #oliv3_arpOff1
+        JSR     oliv3_ArpOffsets
+        PULS    X
+oliv3_fxOffDone1:
 
         LDB     ,X+                     ; repeat (offset 5, read LAST)
         STB     <oliv3_repeatCnt1
@@ -1458,6 +1742,11 @@ oliv3_fxPair2:                          ; (label only: the fx-decode check in
 oliv3_fxOk2w:
         STB     <oliv3_fxType2w
         STA     <oliv3_fxParam2w
+        ; No arpeggio-offset computation here: on this channel tempNote2w (the
+        ; base note) is only known after the ins bit 7 dispatch, so the offsets
+        ; are built in oliv3_ch2wIns, which both the new-note and the keep path
+        ; reach.  The sample path never gets there and forces FX_NONE below.
+oliv3_fxOffDone2w:
 
         LDB     ,X+                     ; repeat (offset 5, read LAST)
         STB     <oliv3_repeatCnt2
@@ -1533,7 +1822,7 @@ oliv3_fxOk2w:
         ; 3) Controllo loop: Start è $FFFF?
         LDD     4,X                     ; loopStart
         CMPD    #$FFFF
-        BEQ     oliv3_trigNoLoop2
+        LBEQ    oliv3_trigNoLoop2       ; long form: the ch2w block grew
 
         ; --- Sample CON loop: precomputa parametri ---
         ; oliv3_loopBase2 = sampleBase2 + loopStart
@@ -1580,6 +1869,15 @@ oliv3_ch2wStart:
         ; ---- New note 0..95 ----
         STA     <oliv3_tempNote2w       ; arp base (never 0xFE / 0xFF)
         CLR     <oliv3_keepNote2w
+        LDB     #FINE_STEP              ; note base / slide re-trigger (ch0 above)
+        MUL
+        ADDD    #FINE_BASE
+        CMPD    #FINE_PMAX              ; PAUSE note 96 saturates, see ch0
+        BLS     oliv3_nbOk2w
+        LDD     #FINE_PMAX
+oliv3_nbOk2w:
+        STD     <oliv3_noteBase2w
+        STD     <oliv3_slidePtr2w
         BRA     oliv3_ch2wIns
 
 oliv3_ch2wDoKeep:
@@ -1607,6 +1905,20 @@ oliv3_ch2wIns:
         ABX
         LDX     ,X
         STX     <oliv3_waveBase2
+
+        ; Arpeggio offsets for the fine table.  This is the channel-2
+        ; equivalent of the ch0/ch1 code in oliv3_fxOkX, and it sits here
+        ; because tempNote2w is only valid from this point on.  It runs for
+        ; both the new-note and the keep path, so an arpeggio whose effect
+        ; memory continues is re-clamped against the note that is actually
+        ; sounding, while a keep/volume row recomputes the identical table.
+        LDA     <oliv3_fxType2w
+        BNE     oliv3_ch2wOffDone
+        LDA     <oliv3_fxParam2w
+        LDB     <oliv3_tempNote2w
+        LDX     #oliv3_arpOff2w
+        JSR     oliv3_ArpOffsets
+oliv3_ch2wOffDone:
 
         ; "keep": freq2w still holds the slid/arped pitch and phase2w /
         ; arpPhase2w are still valid, so only the fx/vol/ins bytes apply.
@@ -1700,9 +2012,164 @@ oliv3_InitDAC:
 
 
 ; ---------------------------------------------------------------------------
-; End of code
+; oliv3_BankSetup
+;
+; Map FINE_BANK into $6000-$9FFF and remember the page that was mapped before.
+;
+; Fail-safe contract: $A7E5 is readable, but a write to it only lands when
+; $A7E7 bit 4 is set, and $A7E7 is write-only (reads return video timing), so
+; the enable state can never be verified by readback.  Nothing in this player
+; depends on it: every page write below is executed unconditionally, and the
+; value read from $A7E5 is used only as the value to write back.  If the page
+; register is not writable, both writes are ignored, the window never moves,
+; and the table is built in - and later read from - the very same page the
+; machine had on entry.  There is no code path whose behaviour depends on
+; whether the register actually took effect.
+; ---------------------------------------------------------------------------
+oliv3_BankSetup:
+        LDA     BANK_REG                ; current page (readback, see above)
+        STA     <oliv3_bankSaved
+        LDA     #FINE_BANK
+        STA     BANK_REG                ; ignored when the register is disabled
+        RTS
+
+
+; ---------------------------------------------------------------------------
+; oliv3_BuildFineTable
+;
+; Fills FINE_BASE..FINE_BASE+6143 (3072 big-endian words) in the page selected
+; by oliv3_BankSetup.  Startup only: measured cost is reported separately, this
+; routine is not isochronous.
+;
+; Per note the 32 fractions come from a Bresenham walk instead of a
+; multiply-and-shift: with diff = 32*q + r,
+;       base + floor(diff*f/32) == base + q*f + floor(r*f/32)
+; so one 16-bit add of the step plus a 0..31 carry accumulator reproduces the
+; exact formula with plain 16-bit arithmetic, for any 16-bit diff (no 21-bit
+; intermediate, no signed multiply).
+;
+; in:  <oliv3_freqPtr = &freqTable[0] (97 words; [96] is the PAUSE slot)
+; out: 6144 bytes at FINE_BASE (notes 0..95, 32 fractions each) and nothing
+;      else: note 95 is a flat block, and oliv3_NextRow clamps the arpeggio
+;      offsets to 95-note, so no position outside the 6144 bytes is reachable
+; ---------------------------------------------------------------------------
+oliv3_BuildFineTable:
+        LDY     <oliv3_freqPtr
+        LDX     #FINE_BASE
+        CLR     <oliv3_fineNote
+
+oliv3_fineNoteLoop:
+        ; ---- base = freqTable[n] ----
+        LDD     ,Y
+        STD     <oliv3_fineBase
+
+        ; ---- diff = freqTable[n+1] - base -------------------------------
+        ; Note 95 has no upper anchor (freqTable[96] is PAUSE), and a
+        ; non-monotone table must not produce a backwards ramp, so both cases
+        ; fall back to a flat block.
+        LDD     #0
+        STD     <oliv3_fineDiff
+        LDA     <oliv3_fineNote
+        CMPA    #FINE_NOTES-1
+        BEQ     oliv3_fineSplit
+        LDD     2,Y
+        SUBD    <oliv3_fineBase
+        BLO     oliv3_fineSplit
+        STD     <oliv3_fineDiff
+
+oliv3_fineSplit:
+        ; ---- step = diff >> 5, rem = diff & 31 ----
+        ; LSRA/RORB (not LSRB/RORA): A is shifted first so its bit 0 lands in
+        ; C and then in B bit 7.  LSRD would be one instruction fewer, but
+        ; asm6809 2.17 does not assemble it.
+        LDD     <oliv3_fineDiff
+        LSRA
+        RORB
+        LSRA
+        RORB
+        LSRA
+        RORB
+        LSRA
+        RORB
+        LSRA
+        RORB
+        STD     <oliv3_fineStep
+        LDA     <oliv3_fineDiff+1
+        ANDA    #$1F
+        STA     <oliv3_fineRem
+
+        ; ---- 32 fractions of this note ----
+        ; err is the Bresenham remainder, reset per note.  It starts at 0 so
+        ; that cell f receives exactly floor(rem*f/32) carries: with err = rem
+        ; the first carry would land one cell early and every block would be
+        ; off by one at its top end.
+        LDD     <oliv3_fineBase
+        STD     <oliv3_fineVal
+        CLR     <oliv3_fineErr
+        LDA     #32
+        STA     <oliv3_fineCnt
+
+oliv3_fineCellLoop:
+        LDD     <oliv3_fineVal
+        STA     ,X+                     ; big-endian, same order as LDD ,Y
+        STB     ,X+
+        ADDD    <oliv3_fineStep
+        STD     <oliv3_fineVal
+
+        LDB     <oliv3_fineErr
+        ADDB    <oliv3_fineRem
+        CMPB    #32
+        BLO     oliv3_fineNoCarry
+        SUBB    #32
+        STB     <oliv3_fineErr
+        LDD     <oliv3_fineVal
+        ADDD    #1
+        STD     <oliv3_fineVal
+        BRA     oliv3_fineCellNext
+
+oliv3_fineNoCarry:
+        STB     <oliv3_fineErr
+
+oliv3_fineCellNext:
+        DEC     <oliv3_fineCnt
+        BNE     oliv3_fineCellLoop
+
+        ; ---- next note ----
+        LEAY    2,Y
+        INC     <oliv3_fineNote
+        LDA     <oliv3_fineNote
+        CMPA    #FINE_NOTES
+        BNE     oliv3_fineNoteLoop
+
+        ; X now holds FINE_BASE+6144 = $9800, i.e. one byte past FINE_END.
+        ; There is no saturation tail: note 95 is a flat block, the arpeggio
+        ; offsets are clamped to 95-note by oliv3_NextRow and the slide
+        ; positions saturate at FINE_PMAX, so nothing can address $9800.
+        RTS
+
 ; ---------------------------------------------------------------------------
 CODE_END       EQU     *
+
+; ---------------------------------------------------------------------------
+; Private stack
+;
+; The player must not inherit the caller's stack: oliv3_ProcessTick runs with
+; the fine-pitch page mapped into $6000-$9FFF, and pushes performed while that
+; page is mapped would be popped after the page is restored.  A stack inside
+; the banked window would therefore be silently corrupted, so the stack is
+; moved to fixed RAM immediately below the direct page.
+;
+; The stack is placed right after the code so it follows code growth; the IF
+; below fails the build if it can ever reach the direct page at $3000.
+; ---------------------------------------------------------------------------
+oliv3_stackBot  EQU     *
+        RMB     64
+
+oliv3_stackTop  EQU     oliv3_stackBot+64
+
+        IF      oliv3_stackTop>$2FDF
+FATAL_STACK_OVERLAPS_DIRECT_PAGE
+        ENDIF
 
 
         ORG     CODE_END
@@ -1821,8 +2288,9 @@ oliv3_arpPhase1:       RMB 1
 ;
 ; Direct-page budget: SONGDATA starts at ORG $3100, so the direct page ends at
 ; $30FF.  These five bytes are the only allocation of the ch2-wavetable fx
-; feature: before them $30A0..$30FF (96 bytes) were free, after them
-; $30A5..$30FF (91 bytes) stay free.  Nothing may be added past $30FF without
+; feature: before them $30A0..$30FF (96 bytes) were free.  The v0x06 banked
+; fine-pitch block below takes another 21 bytes ($30A5..$30B9), so
+; $30BA..$30FF (70 bytes) stay free.  Nothing may be added past $30FF without
 ; moving SONGDATA.
 oliv3_tempNote2w:      RMB 1          ; arp base for the ch2 wavetable path
 oliv3_fxType2w:        RMB 1          ; FX_NONE while ch2 is a sample or OFF
@@ -1831,10 +2299,44 @@ oliv3_arpPhase2w:      RMB 1
 oliv3_keepNote2w:      RMB 1          ; 1 = current ch2 wavetable record is a keep row
 
 ; ---------------------------------------------------------------------------
+; Banked fine-pitch table state (see oliv3_BuildFineTable / oliv3_BankSetup).
+;
+; One 16-bit slide position per wavetable channel.  The value is already a
+; table *address*: FINE_BASE + note*64 + 2*fraction, i.e. the position lives in
+; note space with 1/32-semitone resolution (one step = 2 bytes).  Storing it
+; pre-biased saves an ADDD per lookup on the hot path.
+;
+; oliv3_bankSaved remembers the page that $A7E5 held at startup so every page
+; switch can be undone without ever needing to read $A7E7.
+;
+; The oliv3_fine* block is only used by the startup table builder.
+; ---------------------------------------------------------------------------
+oliv3_slidePtr0:       RMB 2          ; ch0 slide position (table address)
+oliv3_slidePtr1:       RMB 2          ; ch1 slide position
+oliv3_slidePtr2w:      RMB 2          ; ch2 wavetable path slide position
+oliv3_noteBase0:       RMB 2          ; ch0 FINE_BASE + tempNote0*FINE_STEP
+oliv3_noteBase1:       RMB 2          ; ch1 arpeggio base address in the table
+oliv3_noteBase2w:      RMB 2          ; ch2 wavetable path arpeggio base
+oliv3_slideStep:       RMB 2          ; 2*fxParam of the tick being run
+oliv3_arpOff0:         RMB 3          ; ch0 arp offsets: 0, param>>4, param&$0F
+oliv3_arpOff1:         RMB 3          ; ch1 ditto
+oliv3_arpOff2w:        RMB 3          ; ch2 wavetable path ditto
+oliv3_bankSaved:       RMB 1          ; page found in BANK_REG at startup
+
+oliv3_fineBase:        RMB 2          ; freqTable[note]
+oliv3_fineDiff:        RMB 2          ; freqTable[note+1] - freqTable[note]
+oliv3_fineStep:        RMB 2          ; diff >> 5
+oliv3_fineVal:         RMB 2          ; running entry value
+oliv3_fineRem:         RMB 1          ; diff & 31
+oliv3_fineErr:         RMB 1          ; Bresenham error accumulator (0..31)
+oliv3_fineNote:        RMB 1          ; 0..95
+oliv3_fineCnt:         RMB 1          ; 32 fractions per note
+
+; ---------------------------------------------------------------------------
 ; Data
 ; ---------------------------------------------------------------------------
         ORG     $3100
 SONGDATA:
-        INCLUDEBIN "90s.bin"
+        INCLUDEBIN "progidi.bin"
 
         END     oliv3_START

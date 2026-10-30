@@ -58,11 +58,11 @@ measured cycle constants:
   `ProcessTick` excluded), and `191` is the `NextRow + ComputeTicks`
   *placeholder*. That placeholder is known to be stale: `tools/emulate_fx06.js`
   measures `oliv3_NextRow` alone (record decode + CheckTempo, ComputeTicks
-  excluded) at 483..783 cycles, and `ComputeTicks` loops
+  excluded) at 560..958 cycles, and `ComputeTicks` loops
   `samplesPerRow/6` times. The v0x04 value (`403 + 24`) did **not** apply to
   this player: it was measured on a player with no tick machinery. Verified by
   `tools/check_cycles_fx06.js` (every listing path = 311) and
-  `tools/emulate_fx06.js` (executes the assembled bytes, 7056 tick runs + 12
+  `tools/emulate_fx06.js` (executes the assembled bytes, 7248 tick runs + 20
   machine-code `oliv3_NextRow` record tests; negative control: `--expect 209`
   fails in both tools). `C_ROW` still needs the DCmoto measurement before the
   absolute tempo is trusted.
