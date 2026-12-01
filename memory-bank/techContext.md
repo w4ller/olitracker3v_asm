@@ -33,6 +33,7 @@
 | `main.asm` (v0x03) | `$3000` | `$4000` | `$6000` | `barbarianintro0.6.bin` |
 | `main_banked.asm` (v0x03) | `$3000` | `$4000` | `$6000` (bank 6) | *(commented out)* |
 | `main_pcm_loop.asm` (v0x04) | `$2100` | `$3000` | `$3100` | `bettyslament2.2.bin` |
+| `main_pcm_loop_fx06.asm` (v0x06) | `$2100` | `$3000` | `$3100` | `90s.bin` |
 | `main_simple.asm` (v0x05) | `$3000` | `$4000` | `$6000` | `thurrican3vsimple.bin` |
 
 ## Timing / tempo model
@@ -48,6 +49,23 @@ measured cycle constants:
   compensation factor).
 - **v0x05** (`thomsonBin3chSimple.cpp`): `C_LOOP = 105`, `OVERHEAD = 300`,
   `TEMPO_COMP = 0.79`, uses `round()`.
+- **v0x06** (`thomsonBin2ch1pcmFx.cpp`): `F_CPU = 1000000`, `C_LOOP = 200`,
+  `C_ROW = 6*311 + 5*61 + 77 + 191 = 2439` (provisional), uses `floor()`. The
+  row is split in `TICKS_PER_ROW = 6` ticks and `oliv3_ProcessTick` runs once
+  per tick, so a row pays it **six** times: `6*311` is exact (`ProcessTick` is
+  isochronous, every path 311 cycles = 102 per channel block × 3 + RTS 5),
+  `5*61 + 77` is the tick-boundary scaffolding (exact from the listing,
+  `ProcessTick` excluded), and `191` is the `NextRow + ComputeTicks`
+  *placeholder*. That placeholder is known to be stale: `tools/emulate_fx06.js`
+  measures `oliv3_NextRow` alone (record decode + CheckTempo, ComputeTicks
+  excluded) at 560..958 cycles, and `ComputeTicks` loops
+  `samplesPerRow/6` times. The v0x04 value (`403 + 24`) did **not** apply to
+  this player: it was measured on a player with no tick machinery. Verified by
+  `tools/check_cycles_fx06.js` (every listing path = 311) and
+  `tools/emulate_fx06.js` (executes the assembled bytes, 7248 tick runs + 20
+  machine-code `oliv3_NextRow` record tests; negative control: `--expect 209`
+  fails in both tools). `C_ROW` still needs the DCmoto measurement before the
+  absolute tempo is trusted.
 
 The players mirror the calibration with explicit padding: `main_pcm_loop.asm`
 inserts ~40 raw cycles ("Padding ... C_LOOP = 200"), while `main_simple.asm`

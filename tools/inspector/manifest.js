@@ -43,6 +43,19 @@ const MANIFEST = {
         rowSize: 2,
         sections: ["tempo", "orders", "directory", "patternData", "wavetables", "freqTable"]
       }
+    },
+    /* Experimental: the player (main_pcm_loop_fx06.asm) is not written yet, but
+     * the exporter is committed and its output must be inspectable. */
+    0x06: {
+      description: "Thomson 2ch+1pcm FX (experimental)",
+      player: "main_pcm_loop_fx06.asm (player pending)",
+      exporter: "thomsonBin2ch1pcmFx.cpp",
+      status: "experimental",
+      layout: {
+        headerSize: 15,
+        rowSize: 6,
+        sections: ["tempo", "orders", "directory", "patternData", "wavetables", "freqTable", "pcmFreqTable", "volTable", "sampleDir", "sampleData"]
+      }
     }
   }
 };

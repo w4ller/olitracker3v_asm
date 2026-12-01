@@ -9,7 +9,11 @@
  * Each parse function returns:
  *   { variant, magic, header, tempo, orders, directory, patternData,
  *     wavetables, freqTable, [pcmFreqTable], [volTable], [sampleDir],
- *     [sampleData], expectedSize, actualSize, errors, sections }
+ *     [sampleData], [effects], [pauseIndex], [warnings], expectedSize,
+ *     actualSize, errors, sections }
+ * `warnings` is only produced by variants that can be structurally valid yet
+ * semantically suspicious (currently v0x06); the UI treats a file with warnings
+ * as green, unlike `errors`.
  */
 'use strict';
 
@@ -102,6 +106,20 @@ const HEADER_LAYOUTS = {
     { key: 'patCount2', label: 'patCount2', offset: 8, size: 1 },
     { key: 'N', label: 'N (notes)', offset: 9, size: 1 },
     { key: 'tempoEventCount', label: 'tempoEventCount', offset: 10, size: 2 }
+  ],
+  /* v0x06 keeps the v0x04 15-byte header, but offset 9 is the *fixed*
+   * frequency-table entry count (97 = 96 notes + the pause note) instead of a
+   * deduplicated note count. */
+  6: [
+    { key: 'orderCount', label: 'orderCount', offset: 4, size: 2 },
+    { key: 'patCount0', label: 'patCount0', offset: 6, size: 1 },
+    { key: 'patCount1', label: 'patCount1', offset: 7, size: 1 },
+    { key: 'patCount2', label: 'patCount2', offset: 8, size: 1 },
+    { key: 'N', label: 'freqTableEntries (fixed 97)', offset: 9, size: 1 },
+    { key: 'V', label: 'V (volumes)', offset: 10, size: 1 },
+    { key: 'I', label: 'I (instruments)', offset: 11, size: 1 },
+    { key: 'S', label: 'S (samples)', offset: 12, size: 1 },
+    { key: 'tempoEventCount', label: 'tempoEventCount', offset: 13, size: 2 }
   ]
 };
 
@@ -275,6 +293,177 @@ function decodePatterns(rd, directory, counts, rowSize, variant, errors) {
   }
 
   return patternData;
+}
+
+/* ---------------------------------------------------------------------------
+ * v0x06 — 2 wavetable channels + 1 PCM channel, with per-row effects.
+ *
+ * Record layout is 6 bytes with the RLE hold count at offset 5:
+ *   ch 0/1 : (noteIdx 0..96, insIdx, volIdx, fxType, fxParam, repeat)
+ *   ch 2   : (noteByte, sampleIdx|0x80, volIdx, fxType, fxParam, repeat)
+ *
+ * ch 0/1 store the *fixed* frequency-table index directly (96 = pause) and
+ * there is no note dedup. ch 2 keeps the v0x04 sentinels: 0x60 = note off,
+ * 0xFF = keep previous note, bit 7 of the second byte selects wavetable
+ * instead of a PCM sample. The fx bytes exist on ch 2 as well but the player
+ * ignores them there, so effects on ch 2 are reported as a warning.
+ * ------------------------------------------------------------------------- */
+const V06_RECORD_SIZE = 6;
+const V06_REPEAT_OFFSET = 5;
+const V06_FREQ_TABLE_ENTRIES = 97;
+const V06_PAUSE_INDEX = 96;
+const V06_NOTE_OFF = 0x60;
+const V06_NOTE_KEEP = 0xFF;
+
+const V06_FX_ARPEGGIO = 0x00;
+const V06_FX_SLIDE_UP = 0x01;
+const V06_FX_SLIDE_DOWN = 0x02;
+
+/* Decode one fx byte pair. "No effect" is (0x00, 0x00); arpeggio shares
+ * fxType 0x00 and is distinguished by a nonzero param, whose nibbles are the
+ * two semitone offsets (high nibble / low nibble). */
+function decodeFx06(fxType, fxParam) {
+  if (fxType === V06_FX_ARPEGGIO) {
+    if (fxParam === 0x00) return { type: 'none', label: '–' };
+    const x = (fxParam >> 4) & 0x0F;
+    const y = fxParam & 0x0F;
+    return { type: 'arp', label: 'arp +' + x + '/+' + y, x: x, y: y };
+  }
+  if (fxType === V06_FX_SLIDE_UP) {
+    return { type: 'slideUp', label: 'slide up ' + fxParam, value: fxParam };
+  }
+  if (fxType === V06_FX_SLIDE_DOWN) {
+    return { type: 'slideDown', label: 'slide down ' + fxParam, value: fxParam };
+  }
+  return {
+    type: 'unknown',
+    label: 'fx 0x' + hexByte(fxType) + ' 0x' + hexByte(fxParam)
+  };
+}
+
+function decodePatternsV06(rd, directory, counts, errors, warnings) {
+  const patternData = [[], [], []];
+  const effects = {
+    any: false,
+    ch2HasEffect: false,
+    channels: [
+      { arp: 0, slideUp: 0, slideDown: 0, unknown: 0 },
+      { arp: 0, slideUp: 0, slideDown: 0, unknown: 0 },
+      { arp: 0, slideUp: 0, slideDown: 0, unknown: 0 }
+    ]
+  };
+  /* Unknown fx types are aggregated per (channel, type) so a corrupt file
+   * cannot flood the banner with one warning per row. */
+  const unknownFx = {};
+  const unknownFxOrder = [];
+
+  for (let ch = 0; ch < 3; ch++) {
+    for (let i = 0; i < counts[ch]; i++) {
+      const entry = directory[ch][i];
+      const records = [];
+      let totalRows = 0;
+      let repeatSum = 0;
+      let maxRepeat = 0;
+      let badNoteBytes = 0;
+      let firstBadNoteByte = null;
+
+      for (let r = 0; r < entry.length; r++) {
+        const p = entry.offset + r * V06_RECORD_SIZE;
+        if (p + V06_RECORD_SIZE > rd.size) {
+          errors.push('Pattern[' + ch + '][' + i + '] runs past the end of the file');
+          break;
+        }
+
+        const note = rd.u8(p, 'pattern[' + ch + '][' + i + '].note');
+        const ins = rd.u8(p + 1, 'pattern[' + ch + '][' + i + '].instrument');
+        const volume = rd.u8(p + 2, 'pattern[' + ch + '][' + i + '].volume');
+        const fxType = rd.u8(p + 3, 'pattern[' + ch + '][' + i + '].fxType');
+        const fxParam = rd.u8(p + 4, 'pattern[' + ch + '][' + i + '].fxParam');
+        const repeat = rd.u8(p + V06_REPEAT_OFFSET, 'pattern[' + ch + '][' + i + '].repeat');
+        const rows = repeat + 1;
+        const fx = decodeFx06(fxType, fxParam);
+
+        let rec;
+        if (ch === 2) {
+          /* ch 2: 0..95 = note, 0x60 = note off, 0xFF = keep. Anything else is
+           * not producible by the exporter and breaks the player's dispatch. */
+          if (note > 95 && note !== V06_NOTE_OFF && note !== V06_NOTE_KEEP) {
+            badNoteBytes++;
+            if (firstBadNoteByte === null) firstBadNoteByte = note;
+          }
+          rec = {
+            note: note,
+            insOrSample: ins & 0x7F,
+            wavetableMode: (ins & 0x80) !== 0,
+            volume: volume,
+            fxType: fxType,
+            fxParam: fxParam,
+            fx: fx,
+            repeat: repeat
+          };
+        } else {
+          rec = {
+            note: note,
+            instrument: ins,
+            volume: volume,
+            fxType: fxType,
+            fxParam: fxParam,
+            fx: fx,
+            repeat: repeat
+          };
+        }
+
+        if (fx.type !== 'none') {
+          effects.any = true;
+          if (ch === 2) effects.ch2HasEffect = true;
+        }
+        if (fx.type === 'arp') effects.channels[ch].arp += rows;
+        else if (fx.type === 'slideUp') effects.channels[ch].slideUp += rows;
+        else if (fx.type === 'slideDown') effects.channels[ch].slideDown += rows;
+        else if (fx.type === 'unknown') {
+          effects.channels[ch].unknown += rows;
+          const key = ch + ':' + fxType;
+          if (!unknownFx[key]) {
+            unknownFx[key] = { ch: ch, type: fxType, rows: 0 };
+            unknownFxOrder.push(key);
+          }
+          unknownFx[key].rows += rows;
+        }
+
+        totalRows += rows;
+        repeatSum += repeat;
+        if (repeat > maxRepeat) maxRepeat = repeat;
+        records.push(rec);
+      }
+
+      if (badNoteBytes) {
+        errors.push('Pattern[2][' + i + ']: ' + badNoteBytes + ' record(s) have an ' +
+          'invalid ch2 note byte (first is 0x' + hexByte(firstBadNoteByte) +
+          '); allowed are 0..95, 0x60 (off) and 0xFF (keep)');
+      }
+
+      patternData[ch].push({
+        index: i,
+        offset: entry.offset,
+        length: entry.length,
+        totalRows: totalRows,
+        avgRepeat: records.length ? Math.round((repeatSum / records.length) * 10) / 10 : 0,
+        maxRepeat: maxRepeat,
+        records: records
+      });
+    }
+  }
+
+  for (let k = 0; k < unknownFxOrder.length; k++) {
+    const u = unknownFx[unknownFxOrder[k]];
+    warnings.push('Channel ' + u.ch + ': ' + u.rows + ' row(s) use unknown fxType 0x' +
+      hexByte(u.type) + ' (only 0x00 arp, 0x01 slide up, 0x02 slide down are defined)');
+  }
+  if (effects.ch2HasEffect) {
+    warnings.push('Channel 2 carries effect rows; the player ignores fx on the PCM channel');
+  }
+
+  return { patternData: patternData, effects: effects };
 }
 
 function parseV03(data) {
@@ -499,6 +688,128 @@ function parseV05(data) {
   };
 }
 
+/* v0x06 — 2 wavetable channels + 1 PCM channel with arp/slide effects.
+ * Same section order as v0x04, but the record stride is 6, the frequency and
+ * PCM-increment tables are the fixed 97 entries, and every record carries a
+ * (fxType, fxParam) pair. */
+function parseV06(data) {
+  const bytes = asBytes(data);
+  const errors = [];
+  const warnings = [];
+  const rd = makeReader(bytes, errors);
+  const ident = checkHeader(rd, 0x06, errors);
+  const header = readHeader(rd, HEADER_LAYOUTS[6], errors);
+
+  /* Both the frequency table and the PCM increment table are the fixed
+   * 96 notes + pause-note layout; a different count shifts every later
+   * section, so it is a hard structural error. */
+  if (header.N !== V06_FREQ_TABLE_ENTRIES) {
+    errors.push('freqTableEntries (header byte 9) must be ' + V06_FREQ_TABLE_ENTRIES +
+      ', found ' + header.N);
+  }
+
+  const base = buildBase(rd, 15, V06_RECORD_SIZE, header, errors);
+  const decoded = decodePatternsV06(rd, base.directory, base.counts, errors, warnings);
+  const patternData = decoded.patternData;
+  const effects = decoded.effects;
+
+  const waveOff = base.patternDataBase + base.totalPatSize;
+  const wavetables = [];
+  for (let i = 0; i < header.I; i++) {
+    wavetables.push(Array.from(rd.slice(waveOff + i * 256, 256, 'wavetable[' + i + ']')));
+  }
+
+  const freqOff = waveOff + header.I * 256;
+  const freqTable = [];
+  for (let i = 0; i < header.N; i++) {
+    freqTable.push(rd.u16(freqOff + i * 2, 'freqTable[' + i + ']'));
+  }
+
+  /* PCM increment is stored as two big-endian words, low word first. */
+  const pcmFreqOff = freqOff + header.N * 2;
+  const pcmFreqTable = [];
+  for (let i = 0; i < header.N; i++) {
+    pcmFreqTable.push(rd.u32FromWords(pcmFreqOff + i * 4, 'pcmFreqTable[' + i + ']'));
+  }
+
+  const volOff = pcmFreqOff + header.N * 4;
+  const volTable = [];
+  for (let i = 0; i < header.V; i++) {
+    volTable.push(Array.from(rd.slice(volOff + i * 22, 22, 'volTable[' + i + ']')));
+  }
+
+  /* Sample directory offsets are relative to the sample-data block. */
+  const sampleDirOff = volOff + header.V * 22;
+  const sampleDir = [];
+  for (let i = 0; i < header.S; i++) {
+    const b = sampleDirOff + i * 6;
+    sampleDir.push({
+      offset: rd.u16(b, 'sampleDir[' + i + '].offset'),
+      length: rd.u16(b + 2, 'sampleDir[' + i + '].length'),
+      loopStart: rd.u16(b + 4, 'sampleDir[' + i + '].loopStart')
+    });
+  }
+
+  const sampleDataOff = sampleDirOff + header.S * 6;
+  let sampleDataSize = 0;
+  for (let i = 0; i < sampleDir.length; i++) {
+    const s = sampleDir[i];
+    s.dataOffset = sampleDataOff + s.offset;
+    s.bytes = Array.from(rd.slice(s.dataOffset, s.length, 'sample[' + i + ']'));
+    if (s.offset + s.length > sampleDataSize) sampleDataSize = s.offset + s.length;
+    /* 0xFFFF is the "no loop" sentinel. */
+    if (s.loopStart !== 0xFFFF && s.loopStart > s.length) {
+      errors.push('Sample[' + i + '] loopStart ' + s.loopStart +
+        ' is beyond its length ' + s.length);
+    }
+  }
+  const sampleData = Array.from(rd.slice(sampleDataOff, sampleDataSize, 'sampleData'));
+
+  const expectedSize = sampleDataOff + sampleDataSize;
+  const actualSize = bytes.byteLength;
+  if (expectedSize !== actualSize) {
+    errors.push('Size mismatch: header counts imply ' + expectedSize +
+      ' bytes, file is ' + actualSize + ' bytes');
+  }
+
+  const sections = [
+    { name: 'header', start: 0, end: 15 },
+    { name: 'tempo', start: base.tempoOff, end: base.orderOff },
+    { name: 'orders', start: base.orderOff, end: base.dirOff },
+    { name: 'directory', start: base.dirOff, end: base.patternDataBase },
+    { name: 'patternData', start: base.patternDataBase, end: waveOff },
+    { name: 'wavetables', start: waveOff, end: freqOff },
+    { name: 'freqTable', start: freqOff, end: pcmFreqOff },
+    { name: 'pcmFreqTable', start: pcmFreqOff, end: volOff },
+    { name: 'volTable', start: volOff, end: sampleDirOff },
+    { name: 'sampleDir', start: sampleDirOff, end: sampleDataOff },
+    { name: 'sampleData', start: sampleDataOff, end: expectedSize }
+  ];
+
+  return {
+    variant: ident.variant,
+    magic: ident.magic,
+    header: header,
+    tempo: base.tempo,
+    orders: base.orders,
+    directory: base.directory,
+    patternData: patternData,
+    wavetables: wavetables,
+    freqTable: freqTable,
+    pcmFreqTable: pcmFreqTable,
+    volTable: volTable,
+    sampleDir: sampleDir,
+    sampleData: sampleData,
+    effects: effects,
+    pauseIndex: V06_PAUSE_INDEX,
+    expectedSize: expectedSize,
+    actualSize: actualSize,
+    errors: errors,
+    warnings: warnings,
+    sections: sections
+  };
+}
+
 function emptyResult(bytes, ident, message) {
   return {
     variant: ident.variant,
@@ -514,7 +825,7 @@ function emptyResult(bytes, ident, message) {
     actualSize: bytes.byteLength,
     errors: [message],
     sections: [],
-    knownVariants: [0x03, 0x04, 0x05]
+    knownVariants: [0x03, 0x04, 0x05, 0x06]
   };
 }
 
@@ -536,9 +847,10 @@ function parseBin(data) {
   if (ident.variant === 0x03) return parseV03(bytes);
   if (ident.variant === 0x04) return parseV04(bytes);
   if (ident.variant === 0x05) return parseV05(bytes);
+  if (ident.variant === 0x06) return parseV06(bytes);
 
   return emptyResult(bytes, ident, 'Unknown variant ID 0x' + hexByte(ident.variant) +
-    ' (known variants: 0x03, 0x04, 0x05)');
+    ' (known variants: 0x03, 0x04, 0x05, 0x06)');
 }
 
 /* Node test hook. In a browser `module` is undefined and this is skipped. */
@@ -547,6 +859,8 @@ if (typeof module !== 'undefined' && module.exports) {
     parseV03: parseV03,
     parseV04: parseV04,
     parseV05: parseV05,
+    parseV06: parseV06,
+    decodeFx06: decodeFx06,
     parseBin: parseBin,
     detectVariant: detectVariant,
     HEADER_LAYOUTS: HEADER_LAYOUTS
