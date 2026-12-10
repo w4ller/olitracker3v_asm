@@ -82,6 +82,38 @@
   560..958 cycles depending on the record, i.e. above the whole 191
   placeholder for `NextRow + ComputeTicks`.
 
+- **v0x03 volume-only fade (player + exporters) — frozen 2026-10-12.**
+  A v0x03 record can carry a "volume-only" flag in bit 7 of the `volIdx` byte:
+  the player re-points only the volume-table base and keeps wavetable,
+  frequency and **phase**, so a fade does not retrigger. `thomsonBin3ch.cpp`
+  and `olitracker core/src/th3.rs` set the bit on fade rows (volume, no note, no
+  instrument) and **carry it across the following hold rows**, so the hold merges
+  into the same volume-only record; without the carry the first hold row is
+  byte-identical to a full record and re-attacks mid-fade. An explicit note
+  (even the same one) clears the flag and still retriggers.
+  - **DCmoto hardware (STEP 1) approved**: fades no longer re-attack, explicit
+    notes still do; the hold-row propagation is approved as implemented.
+  - Container unchanged, **no variant bump**: `volIdx` is 4 bits, songs with no
+    fade rows are byte-identical, old files decode as before. Documented in
+    `olitracker/docs/TH3_FORMAT.md` (carry = approved extension, reason, and
+    the no-bump exception).
+  - Cycle cost (`cycle6809.py --entry oliv3_NextRow`): min **79**, mean
+    **303.5**, worst **518**, **54** paths (was 16). Per channel: full record
+    **155**, volume-only **89**, delta **66**; the `BMI` is +3 on the
+    full-record path only.
+  - Frozen fixtures + tests: `olitracker3v_asm/tests/` (`fade_demo`,
+    `retrig_demo`, `fade_hw`, `rle_edge`; `tests/run_tests.py`;
+    `tools/gen_th3_v03.py --check`). Rust parity: `core/tests/volume_only.rs`
+    (emit rule, RLE boundaries, import/export round trip, player phase, and the
+    two Furnace demos). The importer decodes bit 7 and keeps an explicit volume
+    cell on a flagged record even when the level does not change, so the record
+    boundary survives a re-export.
+  - Derivatives: `main_pcm_loop.asm` ch0/1 (108 paths, mean **390.5**, worst
+    **653**; full **155** / fade **89**) and `main_pcm_loop_fx06.asm` ch0/1
+    (full **301** / fade **159**; the flag is peeked before the note decode so a
+    fade equals a `0xFE` keep and preserves an in-progress slide). No new
+    direct-page RAM in any player.
+
 ## Focus / next steps
 
 0. **v0x06 open items** (everything else on this variant is green):
@@ -104,10 +136,23 @@
    `tools/inspector/manifest.js` and add a parser in `parser.js` alongside the
    existing `parseV03`/`04`/`05`.
 
+3. **(done 2026-10-12) v0x03 timing recalibration + exporter mirror.** The
+   numbers are in `core/src/engine.rs`, `core/tests/player_timing.rs`,
+   `tools/calibrate.py`, `docs/PLAYER_TIMING.md`, `docs/THOMSON_DAC.md`; the
+   olitracker exporter/importer mirror the rule (0x03 and, for code parity, the
+   0x04 player). Correction to the old note: **the overhead change is not a 3 %
+   tempo error**. Legacy keeps the frozen anchors (spr 775), so 9.5 extra cycles
+   on 124294 is **+76 ppm** (+0.0076 %); Exact mode rounds to the same spr 779
+   and is ~0.045 % low at 120 BPM from integer rounding.
+
 ## Active decisions / constraints
 
 - The memory bank lives only in `olitracker3v_asm/`; nothing is added to
   `furnace/`.
+- **Always rebuild the Furnace binary before testing an exporter change.** The
+  STEP-1 DCmoto run briefly tested a stale build: the bit-7 fade behaviour only
+  appeared after a full rebuild of `thomsonBin3ch.cpp`. Rebuild, then re-export
+  the test song, then flash/play - never reuse an older `.bin`.
 - The furnace fork stays clean (Furnace files only) for upstream merges.
 - Released players are never edited in place — duplicate to create a new variant.
 - All files in English.

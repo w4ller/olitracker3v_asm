@@ -4,6 +4,20 @@
 
 - **v0x03** player + exporter: `main.asm` ← `thomsonBin3ch.cpp`
   (3 wavetable channels, volumes, instruments).
+- **v0x03 volume-only fade — frozen 2026-10-12.** `thomsonBin3ch.cpp` and
+  `olitracker core/src/th3.rs` set bit 7 of the `volIdx` byte on fade rows
+  (volume, no note/ins) and **carry it across the hold**, so the hold merges into
+  the same volume-only record; `main.asm` decodes bit 7 as "volume only" (keeps
+  wavetable/frequency/phase, re-points `volBase`). An explicit note clears the
+  flag and still retriggers. Container unchanged, songs with no fade rows are
+  byte-identical (no variant bump). **DCmoto hardware approved** the behaviour
+  and the carry. `oliv3_NextRow`: min **79**, mean **303.5**, worst **518**,
+  **54** paths (was 16); per channel full **155** / fade **89** / delta **66**
+  (the `BMI` is +3 on the full-record path). Fixtures and tests under
+  `tests/`; Rust parity in `core/tests/volume_only.rs`. The same decode path is
+  in `main_pcm_loop.asm` ch0/1 (mean **390.5**, worst **653**, 108 paths) and
+  `main_pcm_loop_fx06.asm` ch0/1 (full **301** / fade **159**, peeked before the
+  note decode so it equals a `0xFE` keep). See `docs/TH3_FORMAT.md` variant 0x03.
 - **v0x04** player + exporter: `main_pcm_loop.asm` ← `thomsonBin2ch1pcm.cpp`
   (2 wavetable + 1 PCM/loop/wave channel).
 - **v0x05** player + exporter: `main_simple.asm` ← `thomsonBin3chSimple.cpp`
@@ -76,6 +90,21 @@
    information only. No warning is emitted for large repeats: a sustained
    note with `repeat = 255` is valid, and the directory stores no
    per-pattern row target to compare against.
+
+## Lessons
+
+- **Rebuild Furnace before testing an exporter change.** The STEP-1 DCmoto run
+  briefly played a stale build, so the bit-7 fade did not appear even though the
+  code was correct. Always rebuild `thomsonBin3ch.cpp`, re-export the test song,
+  then play; never reuse an older `.bin`.
+- **A "measured" overhead is only valid for the exact listing that produced it.**
+  Adding the fade path changed the 0x03 mean 294 -> 303.5 (54 paths) and the 0x04
+  mean 384 -> 390.5 (108 paths); both are re-derived, never carried over.
+- **A stale `/tmp` generator is not a spec.** The STEP-1 demos used a 0xFF square
+  (the Furnace fallback) which is *not* DAC-native: the player indexes the
+  22-byte volume block with the raw wave byte, so values above 21 read past it.
+  The committed generated fixtures use `WAVE_MAX` (21) and an spr with a whole
+  BPM (2026 = BPM 46) so the Rust importer can round-trip them.
 
 ## Status summary
 
