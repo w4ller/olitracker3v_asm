@@ -172,9 +172,31 @@ def test_generator_is_reproducible():
           r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", " | "))
 
 
+def test_olitracker_copies_are_in_sync():
+    print("olitracker fixture copies")
+    other = os.path.join(os.path.dirname(ROOT), "olitracker", "core", "tests", "fixtures")
+    if not os.path.isdir(other):
+        print("  skip (no sibling olitracker checkout)")
+        return
+    for name in sorted(os.listdir(FIX)):
+        if not name.endswith(".bin"):
+            continue
+        with open(os.path.join(FIX, name), "rb") as fh:
+            here = fh.read()
+        path = os.path.join(other, name)
+        try:
+            with open(path, "rb") as fh:
+                there = fh.read()
+        except OSError as exc:
+            check("%s is present" % name, False, str(exc))
+            continue
+        check("%s matches" % name, here == there)
+
+
 def main():
     for fn in (test_fade_demo, test_retrig_demo, test_rle_edge,
-               test_fade_hw, test_generator_is_reproducible):
+               test_fade_hw, test_generator_is_reproducible,
+               test_olitracker_copies_are_in_sync):
         fn()
         print()
     if FAILS:

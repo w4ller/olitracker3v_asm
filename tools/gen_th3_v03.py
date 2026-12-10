@@ -53,9 +53,12 @@ VOLUME_TABLE = [
     [0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,0x10,0x11,0x12,0x13,0x14,0x15],
 ]
 
-# Default instrument 0: full-scale square (the fallback the exporters use when
-# a song has no wavetable for an instrument index).
-SQUARE = bytes(0xFF if j < 128 else 0x00 for j in range(WAVE_LEN))
+# Default instrument 0: DAC-native full-scale square. Wave bytes index the
+# 22-byte volume block directly in the player, so they must stay in 0..=21
+# (WAVE_MAX); the Furnace exporter's 0xFF/0x00 fallback is *not* DAC-native and
+# olitracker clamps it on import.
+WAVE_MAX = 21
+SQUARE = bytes(WAVE_MAX if j >= WAVE_LEN // 2 else 0 for j in range(WAVE_LEN))
 
 
 def _round(x):
@@ -207,7 +210,7 @@ def hardware_demo():
     pat[32] = {"note": 48, "ins": 0, "vol": 15}
     for i, cell in enumerate(_fade_block(15), start=33):
         pat[i] = cell
-    return {"length": 64, "channels": [pat, [{}] * 64, [{}] * 64], "spr": 2000}
+    return {"length": 64, "channels": [pat, [{}] * 64, [{}] * 64], "spr": 2026}
 
 
 def rle_edge():
@@ -227,7 +230,9 @@ def rle_edge():
     pat[2] = {"vol": 15}
     pat[3] = {"vol": 14}
     pat[4] = {"vol": 13}
-    return {"length": 16, "channels": [pat, [{}] * 16, [{}] * 16], "spr": 2000}
+    # 2026 is what the frozen Legacy formula stores for BPM 46, so the Rust
+    # importer can recover the tempo and the re-export is byte-identical.
+    return {"length": 16, "channels": [pat, [{}] * 16, [{}] * 16], "spr": 2026}
 
 
 GENERATED = {
