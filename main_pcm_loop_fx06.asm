@@ -1504,9 +1504,12 @@ oliv3_NextRow:
 
         ; ---- Channel 0 ----
         LDA     <oliv3_repeatCnt0
-        BNE     oliv3_skipRead0
+        LBNE    oliv3_skipRead0
 
         LDX     <oliv3_patternPtr0
+
+        LDA     2,X                     ; volume byte: bit 7 = volume-only
+        LBMI    oliv3_volOnly0
 
         LDA     ,X+                     ; noteIdx (0..96, or 0xFE = keep)
         CMPA    #NOTE_KEEP
@@ -1615,12 +1618,14 @@ oliv3_skipRead0:
 
 oliv3_doneCh0:
 
-
         ; ---- Channel 1 ----
         LDA     <oliv3_repeatCnt1
-        BNE     oliv3_skipRead1
+        LBNE    oliv3_skipRead1
 
         LDX     <oliv3_patternPtr1
+
+        LDA     2,X                     ; volume byte: bit 7 = volume-only
+        LBMI    oliv3_volOnly1
 
         LDA     ,X+                     ; noteIdx (0..96, or 0xFE = keep)
         CMPA    #NOTE_KEEP
@@ -1712,6 +1717,7 @@ oliv3_skipRead1:
         DEC     <oliv3_repeatCnt1
 
 oliv3_doneCh1:
+
         ; ---- Channel 2 (PCM sample or shared wavetable) ----
         LDA     <oliv3_repeatCnt2
         LBNE     oliv3_skipRead2
@@ -1992,6 +1998,82 @@ oliv3_noNewOrder:
         STD     <oliv3_currentRow
 
         RTS
+; ---------------------------------------------------------------------------
+; Volume-only record (bit 7 of the volume byte) - cold path, reached with a
+; long branch from channel 0/1. Re-points the volume base only: the note and
+; instrument bytes are the running values, so nothing is rebased and no phase
+; (waveform or arpeggio) is reset. Effects still apply. No new RAM.
+; ---------------------------------------------------------------------------
+oliv3_volOnly0:
+        LDA     ,X+                     ; noteIdx (the running value: ignored)
+        LDA     ,X+                     ; insIdx  (the running value: ignored)
+        LDA     ,X+                     ; volIdx
+        STA     <oliv3_tempVol0
+        LDB     ,X+                     ; fxType
+        LDA     ,X+                     ; fxParam
+        BNE     oliv3_voFxOk0           ; param != 0: arp / slide with a delta
+        TSTB
+        BNE     oliv3_voFxOk0           ; (0x01|0x02, 0x00): slide of 0, keep it
+        LDB     #FX_NONE                ; (0x00, 0x00) = no effect (see ch0 main)
+oliv3_voFxOk0:
+        STB     <oliv3_fxType0
+        STA     <oliv3_fxParam0
+        TSTB
+        BNE     oliv3_voFxOffDone0
+        PSHS    X
+        LDB     <oliv3_tempNote0        ; arp base = the note already playing
+        LDX     #oliv3_arpOff0
+        JSR     oliv3_ArpOffsets
+        PULS    X
+oliv3_voFxOffDone0:
+        LDA     <oliv3_tempVol0         ; raw volume byte (bit 7 set)
+        ANDA    #$0F
+        LDB     #22
+        MUL
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase0
+
+        LDB     ,X+                     ; repeat (offset 5, read LAST)
+        STB     <oliv3_repeatCnt0
+        STX     <oliv3_patternPtr0
+        JMP     oliv3_doneCh0
+
+oliv3_volOnly1:
+        ; Same as channel 0 with the channel-1 cells.
+        LDA     ,X+                     ; noteIdx (the running value: ignored)
+        LDA     ,X+                     ; insIdx  (the running value: ignored)
+        LDA     ,X+                     ; volIdx
+        STA     <oliv3_tempVol1
+        LDB     ,X+                     ; fxType
+        LDA     ,X+                     ; fxParam
+        BNE     oliv3_voFxOk1
+        TSTB
+        BNE     oliv3_voFxOk1
+        LDB     #FX_NONE
+oliv3_voFxOk1:
+        STB     <oliv3_fxType1
+        STA     <oliv3_fxParam1
+        TSTB
+        BNE     oliv3_voFxOffDone1
+        PSHS    X
+        LDB     <oliv3_tempNote1        ; arp base = the note already playing
+        LDX     #oliv3_arpOff1
+        JSR     oliv3_ArpOffsets
+        PULS    X
+oliv3_voFxOffDone1:
+        LDA     <oliv3_tempVol1         ; raw volume byte (bit 7 set)
+        ANDA    #$0F
+        LDB     #22
+        MUL
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase1
+
+        LDB     ,X+                     ; repeat (offset 5, read LAST)
+        STB     <oliv3_repeatCnt1
+        STX     <oliv3_patternPtr1
+        JMP     oliv3_doneCh1
+
+
 
 
 ; ---------------------------------------------------------------------------

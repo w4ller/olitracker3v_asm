@@ -229,6 +229,7 @@ const OPS = {
   0x30: { m: 'LEAX', mode: 'idx', cy: 5 },
   0x31: { m: 'LEAY', mode: 'idx', cy: 5 },
   0x3d: { m: 'MUL', mode: 'inh', cy: 11 },
+  0x7e: { m: 'JMP', mode: 'ext', cy: 4 },
   0x46: { m: 'RORA', mode: 'inh', cy: 2 },
   0x49: { m: 'ROLA', mode: 'inh', cy: 2 },
   0x54: { m: 'LSRB', mode: 'inh', cy: 2 },
@@ -515,6 +516,11 @@ class CPU {
       case 'RTS':
         this.pc = this.rdw(this.s);
         this.s = (this.s + 2) & 0xffff;
+        break;
+      // JMP >addr: only the volume-only cold blocks use it (a long reach back to
+      // the channel tail), but it is a plain absolute jump.
+      case 'JMP':
+        this.pc = this.memAddr;
         break;
       case 'ABX':
         this.x = (this.x + this.b) & 0xffff;
@@ -1230,6 +1236,12 @@ function main() {
     freqPtr: need(labels, 'oliv3_freqPtr'),
     freq0: need(labels, 'oliv3_freq0'),
     freq1: need(labels, 'oliv3_freq1'),
+    phase0: need(labels, 'oliv3_phase0'),
+    phase1: need(labels, 'oliv3_phase1'),
+    waveBase0: need(labels, 'oliv3_waveBase0'),
+    waveBase1: need(labels, 'oliv3_waveBase1'),
+    volBase0: need(labels, 'oliv3_volBase0'),
+    volBase1: need(labels, 'oliv3_volBase1'),
     fxType0: need(labels, 'oliv3_fxType0'),
     fxType1: need(labels, 'oliv3_fxType1'),
     fxParam0: need(labels, 'oliv3_fxParam0'),
@@ -1505,6 +1517,8 @@ function describeChannel(c) {
   // (fxType, fxParam) pair, so the pair load is the 5th instruction after the
   // label.  Channel 2 reads its pair in the record parse shared by both of its
   // paths, and oliv3_fxPair2 sits directly on that load (offset 0).
+  // (The volume-only dispatch sits before the note decode, so it does not move
+  // these offsets; it has its own machine-code case below.)
   // Execution stops at the oliv3_fxOkX label; the two stores that follow
   // commit the normalised pair.
   const addrToIndex = new Map();
@@ -1720,6 +1734,30 @@ function describeChannel(c) {
     wrWord(sym.waveBase2, pre.waveBase2 === undefined ? 0 : pre.waveBase2);
     mem[sym.keepNote0] = 0;
     mem[sym.keepNote1] = 0;
+    // Opt-in ch0/ch1 seeding: only the fields a case names are written, so the
+    // "no state reseeded" continuity tests keep working. Must be one-liners.
+    const seedW = (symAddr, v) => { if (v !== undefined) wrWord(symAddr, v); };
+    const seedB = (symAddr, v) => { if (v !== undefined) mem[symAddr] = v; };
+    seedB(sym.tempNote0, pre.tempNote0);
+    seedB(sym.tempNote1, pre.tempNote1);
+    seedW(sym.freq0, pre.freq0);
+    seedW(sym.freq1, pre.freq1);
+    seedW(sym.phase0, pre.phase0);
+    seedW(sym.phase1, pre.phase1);
+    seedW(sym.waveBase0, pre.waveBase0);
+    seedW(sym.waveBase1, pre.waveBase1);
+    seedW(sym.volBase0, pre.volBase0);
+    seedW(sym.volBase1, pre.volBase1);
+    seedW(sym.noteBase0, pre.noteBase0);
+    seedW(sym.noteBase1, pre.noteBase1);
+    seedW(sym.slidePtr0, pre.slidePtr0);
+    seedW(sym.slidePtr1, pre.slidePtr1);
+    seedB(sym.arpPhase0, pre.arpPhase0);
+    seedB(sym.arpPhase1, pre.arpPhase1);
+    seedB(sym.fxType0, pre.fxType0);
+    seedB(sym.fxType1, pre.fxType1);
+    seedB(sym.fxParam0, pre.fxParam0);
+    seedB(sym.fxParam1, pre.fxParam1);
 
     cpuResetAt(sym.nextRow);
     while (cpu.pc !== SENTINEL && cpu.pc >= 0x2000 && cpu.steps < 4000) cpu.step();
@@ -1768,6 +1806,12 @@ function describeChannel(c) {
       slidePtr2w: rdWord(sym.slidePtr2w),
       freq0: rdWord(sym.freq0),
       freq1: rdWord(sym.freq1),
+      phase0: rdWord(sym.phase0),
+      phase1: rdWord(sym.phase1),
+      waveBase0: rdWord(sym.waveBase0),
+      waveBase1: rdWord(sym.waveBase1),
+      volBase0: rdWord(sym.volBase0),
+      volBase1: rdWord(sym.volBase1),
       arpOff0: [mem[sym.arpOff0], mem[sym.arpOff0 + 1], mem[sym.arpOff0 + 2]],
       arpOff1: [mem[sym.arpOff1], mem[sym.arpOff1 + 1], mem[sym.arpOff1 + 2]],
       arpOff2w: [mem[sym.arpOff2w], mem[sym.arpOff2w + 1], mem[sym.arpOff2w + 2]],
@@ -1970,6 +2014,29 @@ function describeChannel(c) {
       ch1: [0xfe, 0x00, 0x01, 0x00, 0x00, 0x00],
       ch2: [0x05, 0x00, 0x00, 0x00, 0x00, 0x00],
     }, { keepNote0: 1, keepNote1: 1, ch2Mode: 0 });
+
+    // 11b. volume-only record (bit 7 of the volume byte): the note and the
+    //      instrument bytes are the running values and must be ignored, so
+    //      nothing in note space or the waveform phase moves - only the volume
+    //      base is re-pointed.  Equivalent to a 0xFE keep plus a volume, which
+    //      is what lets a fade survive an in-progress slide.
+    nrCase('ch0 volume-only record keeps note, phase and slide position', {
+      ...base3,
+      ch0: [0x05, 0x00, 0x85, 0x00, 0x00, 0x00],
+      pre: {
+        tempNote0: 0x05, freq0: 0x1234, phase0: 0x4321,
+        waveBase0: NR_WAVE + NR_WAVE_STRIDE, volBase0: NR_VOL,
+        noteBase0: 0x8000 + 5 * 64, slidePtr0: 0x8000 + 5 * 64 + 4,
+        arpPhase0: 2, fxType0: 0x01, fxParam0: 0x02,
+      },
+    }, {
+      tempNote0: 0x05,
+      freq0: 0x1234, phase0: 0x4321,
+      waveBase0: NR_WAVE + NR_WAVE_STRIDE,
+      volBase0: NR_VOL + 5 * 22,
+      noteBase0: 0x8000 + 5 * 64, slidePtr0: 0x8000 + 5 * 64 + 4,
+      arpPhase0: 2, fxType0: FX_NONE, fxParam0: 0x00,
+    });
 
     // 12. $60 wins over note 96 on channel 2 (0x60 is the OFF sentinel there,
     //     so the "pause" note is only reachable on ch0/ch1)

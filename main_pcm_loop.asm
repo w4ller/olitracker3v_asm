@@ -799,6 +799,7 @@ oliv3_NextRow:
 
         LDA     ,X+
         STA     <oliv3_tempVol0
+        BMI     oliv3_volOnly0        ; bit 7 set = volume-only record (keep note/phase)
 
         LDB     ,X+
         STB     <oliv3_repeatCnt0
@@ -835,6 +836,21 @@ oliv3_NextRow:
 
         BRA     oliv3_doneCh0
 
+oliv3_volOnly0:
+        ; Volume-only record: wavetable, frequency, phase and the PCM state are
+        ; inherited from the running note. A still holds the raw volume byte
+        ; (bit 7 set). No new RAM: the shared temp bytes are untouched here.
+        LDB     ,X+
+        STB     <oliv3_repeatCnt0
+        STX     <oliv3_patternPtr0
+
+        ANDA    #$0F
+        LDB     #22
+        MUL
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase0
+        BRA     oliv3_doneCh0
+
 oliv3_skipRead0:
         DEC     <oliv3_repeatCnt0
 
@@ -855,6 +871,7 @@ oliv3_doneCh0:
 
         LDA     ,X+
         STA     <oliv3_tempVol1
+        BMI     oliv3_volOnly1        ; bit 7 set = volume-only record (keep note/phase)
 
         LDB     ,X+
         STB     <oliv3_repeatCnt1
@@ -889,6 +906,19 @@ oliv3_doneCh0:
         CLR     <oliv3_phase1
         CLR     <oliv3_phase1+1
 
+        BRA     oliv3_doneCh1
+
+oliv3_volOnly1:
+        ; Volume-only record: see channel 0.
+        LDB     ,X+
+        STB     <oliv3_repeatCnt1
+        STX     <oliv3_patternPtr1
+
+        ANDA    #$0F
+        LDB     #22
+        MUL
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase1
         BRA     oliv3_doneCh1
 
 oliv3_skipRead1:
