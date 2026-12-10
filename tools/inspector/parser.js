@@ -272,6 +272,11 @@ function decodePatterns(rd, directory, counts, rowSize, variant, errors) {
           };
         }
 
+        // Keep the bytes as stored: the volume byte of a v0x03 record carries
+        // the volume-only flag in a bit the decoded fields deliberately split,
+        // and the CLI diff compares records byte for byte.
+        rec.raw = Array.from(rd.slice(p, rowSize, 'pattern[' + ch + '][' + i + ']'));
+
         // repeat = additional rows to hold, so the record spans repeat + 1
         // rows. repeat = 0 is the normal one-row case (see oliv3_NextRow).
         totalRows += rec.repeat + 1;
@@ -293,6 +298,131 @@ function decodePatterns(rd, directory, counts, rowSize, variant, errors) {
   }
 
   return patternData;
+}
+
+/* ---------------------------------------------------------------------------
+ * v0x03 volume-only records (approved 0x03 extension).
+ *
+ * The record's third byte is the volume row index in bits 0..3 (V <= 16) plus
+ * three flag bits:
+ *
+ *   bit 7     volume only: re-point the volume base and keep the wavetable,
+ *             frequency and phase of the note already running, so the row
+ *             does not re-attack. The exporters also carry the flag on the
+ *             hold rows that follow a fade, which is what makes "fade and
+ *             hold" a single RLE run.
+ *   bits 6..4 unused, must read 0 (nothing in the format defines them).
+ *
+ * Every record is therefore one of:
+ *
+ *   FULL     a note cell is present (or the first row): the player reloads the
+ *            wavetable pointer, the frequency and the phase = an attack.
+ *   VOLONLY  flagged: volume change only, no attack.
+ *   PAUSE    the note index resolves to frequency 0 (the pause entry the
+ *            exporter always appends); there is no running note to keep, so
+ *            the player takes the full path.
+ *
+ * The annotation rewrites `volume` to the 4-bit index, keeps the byte as
+ * `volByte`, and adds `startRow` / `span` / `kind` so the summary below (and
+ * `inspect.js --diff`) can talk about rows instead of file offsets.
+ * ------------------------------------------------------------------------- */
+const VOL_FLAG_BIT = 0x80;
+const VOL_INDEX_MASK = 0x0F;
+const VOL_UNDEFINED_MASK = 0x70;
+
+function annotateVolumeOnly(patternData, freqTable, warnings) {
+  const channels = [];
+  const totals = { patterns: 0, records: 0, full: 0, flagged: 0, pause: 0, rows: 0 };
+
+  for (let ch = 0; ch < 3; ch++) {
+    const chansum = {
+      channel: ch,
+      patterns: patternData[ch].length,
+      records: 0,
+      full: 0,
+      flagged: 0,
+      pause: 0,
+      rows: 0,
+      runs: []
+    };
+    const undefinedSeen = {};
+
+    for (let pi = 0; pi < patternData[ch].length; pi++) {
+      const pattern = patternData[ch][pi];
+      let row = 0;
+      let run = null;
+
+      for (let ri = 0; ri < pattern.records.length; ri++) {
+        const rec = pattern.records[ri];
+        const volByte = rec.volume;
+        const volumeOnly = (volByte & VOL_FLAG_BIT) !== 0;
+        const volume = volByte & VOL_INDEX_MASK;
+        const undefinedBits = volByte & VOL_UNDEFINED_MASK;
+        const span = rec.repeat + 1;
+        const freq = (rec.note < freqTable.length) ? freqTable[rec.note] : null;
+        const pause = freq === 0;
+
+        rec.volByte = volByte;
+        rec.volumeOnly = volumeOnly;
+        rec.volume = volume;
+        rec.undefinedBits = undefinedBits;
+        rec.startRow = row;
+        rec.span = span;
+        rec.kind = volumeOnly ? 'VOLONLY' : (pause ? 'PAUSE' : 'FULL');
+
+        if (undefinedBits && !undefinedSeen[undefinedBits]) {
+          undefinedSeen[undefinedBits] = true;
+          warnings.push('Channel ' + ch + ': volume byte 0x' + hexByte(volByte) +
+            ' sets undefined bit(s) 0x' + hexByte(undefinedBits) +
+            ' (only bit 7 is defined on top of the 0..15 volume index)');
+        }
+
+        chansum.records += 1;
+        chansum.rows += span;
+        if (rec.kind === 'VOLONLY') chansum.flagged += 1;
+        else if (rec.kind === 'PAUSE') chansum.pause += 1;
+        else chansum.full += 1;
+
+        /* A flagged run is a maximal sequence of flagged records inside one
+         * pattern. The run's row span is what the player never leaves the
+         * volume-only path for, so a faded note held for N rows shows up as
+         * one run of N rows no matter how many records were packed into it. */
+        if (volumeOnly) {
+          if (!run) {
+            run = {
+              pattern: pi,
+              startRow: row,
+              endRow: row + span - 1,
+              rows: span,
+              records: 0,
+              fromVolume: volume,
+              toVolume: volume
+            };
+            chansum.runs.push(run);
+          } else {
+            run.endRow = row + span - 1;
+            run.rows = run.endRow - run.startRow + 1;
+          }
+          run.records += 1;
+          run.toVolume = volume;
+        } else {
+          run = null;
+        }
+
+        row += span;
+      }
+    }
+
+    totals.patterns += chansum.patterns;
+    totals.records += chansum.records;
+    totals.full += chansum.full;
+    totals.flagged += chansum.flagged;
+    totals.pause += chansum.pause;
+    totals.rows += chansum.rows;
+    channels.push(chansum);
+  }
+
+  return { channels: channels, totals: totals, anyFlagged: totals.flagged > 0 };
 }
 
 /* ---------------------------------------------------------------------------
@@ -413,6 +543,9 @@ function decodePatternsV06(rd, directory, counts, errors, warnings) {
           };
         }
 
+        rec.raw = Array.from(rd.slice(p, V06_RECORD_SIZE,
+          'pattern[' + ch + '][' + i + ']'));
+
         if (fx.type !== 'none') {
           effects.any = true;
           if (ch === 2) effects.ch2HasEffect = true;
@@ -493,6 +626,13 @@ function parseV03(data) {
     volTable.push(Array.from(rd.slice(volOff + i * 22, 22, 'volTable[' + i + ']')));
   }
 
+  /* Decode the volume byte (bit 7 = volume only) and summarise the flagged
+   * runs. This needs the frequency table: a record whose note index resolves
+   * to frequency 0 is the pause, and the flag only means something on a note
+   * that is actually sounding. */
+  const warnings = [];
+  const volumeOnly = annotateVolumeOnly(patternData, freqTable, warnings);
+
   const expectedSize = volOff + header.V * 22;
   const actualSize = bytes.byteLength;
   if (expectedSize !== actualSize) {
@@ -522,9 +662,11 @@ function parseV03(data) {
     wavetables: wavetables,
     freqTable: freqTable,
     volTable: volTable,
+    volumeOnly: volumeOnly,
     expectedSize: expectedSize,
     actualSize: actualSize,
     errors: errors,
+    warnings: warnings,
     sections: sections
   };
 }
@@ -861,9 +1003,12 @@ if (typeof module !== 'undefined' && module.exports) {
     parseV05: parseV05,
     parseV06: parseV06,
     decodeFx06: decodeFx06,
+    annotateVolumeOnly: annotateVolumeOnly,
     parseBin: parseBin,
     detectVariant: detectVariant,
-    HEADER_LAYOUTS: HEADER_LAYOUTS
+    HEADER_LAYOUTS: HEADER_LAYOUTS,
+    VOL_FLAG_BIT: VOL_FLAG_BIT,
+    VOL_INDEX_MASK: VOL_INDEX_MASK
   };
 }
 

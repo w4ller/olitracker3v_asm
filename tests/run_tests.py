@@ -16,6 +16,7 @@ Usage:
 """
 
 import os
+import shutil
 import subprocess
 import sys
 
@@ -172,6 +173,20 @@ def test_generator_is_reproducible():
           r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", " | "))
 
 
+def test_inspector():
+    print("tools/inspector (volume-byte decode + --diff)")
+    node = shutil.which("node")
+    if not node:
+        print("  skip (node not found)")
+        return
+    r = subprocess.run([node, os.path.join(ROOT, "tools", "inspector",
+                                           "test_inspector.js")],
+                       capture_output=True, text=True)
+    detail = (r.stdout + r.stderr).strip().splitlines()
+    check("inspector checks pass", r.returncode == 0,
+          detail[-1] if detail else "")
+
+
 def test_olitracker_copies_are_in_sync():
     print("olitracker fixture copies")
     other = os.path.join(os.path.dirname(ROOT), "olitracker", "core", "tests", "fixtures")
@@ -196,7 +211,7 @@ def test_olitracker_copies_are_in_sync():
 def main():
     for fn in (test_fade_demo, test_retrig_demo, test_rle_edge,
                test_fade_hw, test_generator_is_reproducible,
-               test_olitracker_copies_are_in_sync):
+               test_inspector, test_olitracker_copies_are_in_sync):
         fn()
         print()
     if FAILS:

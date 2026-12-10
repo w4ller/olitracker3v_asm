@@ -195,6 +195,19 @@ main { max-width: 1180px; margin: 0 auto; padding: 18px 22px 60px; }
   white-space: nowrap;
 }
 .table .chip { cursor: default; padding: 1px 8px; }
+/* v0x03 record kinds: FULL = note loaded, VOLONLY = bit 7 flag, PAUSE =
+ * the note index resolves to frequency 0. */
+.table .kind {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+.table .kind.full { color: #a8bacd; background: #20262e; border-color: #3a4450; }
+.table .kind.volonly { color: #7fe0a8; background: #14301f; border-color: #2c5a3d; }
+.table .kind.pause { color: #ffcf70; background: #332b1a; border-color: #6b5a33; }
 
 .scroll-x { overflow-x: auto; }
 

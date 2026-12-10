@@ -488,10 +488,89 @@
     return wrap;
   }
 
+  function kindChip(kind) {
+    if (kind === 'VOLONLY') return el('span', 'kind volonly', 'VOLONLY');
+    if (kind === 'PAUSE') return el('span', 'kind pause', 'PAUSE');
+    return el('span', 'kind full', 'FULL');
+  }
+
+  /* v0x03 only: the volume byte decoded (flag + 4-bit index) plus the flagged
+   * runs per channel, so the rows a fade covers without an attack are visible
+   * next to the record table that produced them. */
+  function renderVolumeOnly(result) {
+    var wrap = el('div');
+    wrap.appendChild(el('h2', '', 'Volume byte — bit 7 = volume only'));
+    wrap.appendChild(el('p', 'dim', 'FULL = the record loads a note (attack) · ' +
+      'VOLONLY = flagged: the player re-points the volume base and keeps the ' +
+      'wavetable, frequency and phase · PAUSE = the note index resolves to ' +
+      'frequency 0.'));
+
+    var totalRuns = 0;
+    var rows = result.volumeOnly.channels.map(function (c) {
+      totalRuns += c.runs.length;
+      return [
+        { num: true, text: c.channel },
+        { num: true, text: c.patterns },
+        { num: true, text: c.records },
+        { num: true, text: c.full },
+        { num: true, text: c.flagged },
+        { num: true, text: c.pause },
+        { num: true, text: c.rows },
+        { num: true, text: c.runs.length }
+      ];
+    });
+    var t = result.volumeOnly.totals;
+    rows.push([
+      el('strong', '', 'total'),
+      { num: true, text: t.patterns },
+      { num: true, text: t.records },
+      { num: true, text: t.full },
+      { num: true, text: t.flagged },
+      { num: true, text: t.pause },
+      { num: true, text: t.rows },
+      { num: true, text: totalRuns }
+    ]);
+    wrap.appendChild(table([
+      { label: 'Ch', num: true }, { label: 'Patterns', num: true },
+      { label: 'Records', num: true }, { label: 'FULL', num: true },
+      { label: 'VOLONLY', num: true }, { label: 'PAUSE', num: true },
+      { label: 'Rows', num: true }, { label: 'Runs', num: true }
+    ], rows));
+
+    if (!result.volumeOnly.anyFlagged) {
+      wrap.appendChild(el('p', 'dim', 'No record carries the flag: this file ' +
+        'has no volume-only (fade) rows, so every volume change re-attacks.'));
+      return wrap;
+    }
+
+    result.volumeOnly.channels.forEach(function (c) {
+      if (!c.runs.length) return;
+      wrap.appendChild(el('h3', '', 'Channel ' + c.channel + ' — ' +
+        c.runs.length + ' flagged run(s)'));
+      var rrows = c.runs.map(function (run) {
+        return [
+          { num: true, text: run.pattern },
+          { num: true, text: run.startRow + '..' + run.endRow },
+          { num: true, text: run.rows },
+          { num: true, text: run.records },
+          { num: true, text: run.fromVolume + ' → ' + run.toVolume }
+        ];
+      });
+      wrap.appendChild(table([
+        { label: 'Pattern', num: true }, { label: 'Rows', num: true },
+        { label: 'Rows covered', num: true }, { label: 'Records', num: true },
+        { label: 'Volume', num: true }
+      ], rrows));
+    });
+
+    return wrap;
+  }
+
   function renderPatternData(result) {
     var wrap = el('div');
-    wrap.appendChild(el('h2', '', 'Pattern data (RLE records)'));
     var v = result.variant;
+    if (v === 0x03 && result.volumeOnly) wrap.appendChild(renderVolumeOnly(result));
+    wrap.appendChild(el('h2', '', 'Pattern data (RLE records)'));
     var rowSize = MANIFEST.variants[v].layout.rowSize;
 
     for (var ch = 0; ch < 3; ch++) {
@@ -565,6 +644,30 @@
               ];
             });
           }
+        } else if (v === 0x03) {
+          headers = [
+            { label: '#', num: true }, { label: 'Row', num: true }, { label: 'Kind' },
+            { label: 'Note', num: true }, { label: 'Ins', num: true },
+            { label: 'Vol byte', num: true }, { label: 'Vol', num: true },
+            { label: 'Rep', num: true }, { label: 'Rows', num: true }
+          ];
+          rows = p.records.map(function (r, i) {
+            return [
+              { num: true, text: i },
+              { num: true, text: r.startRow },
+              kindChip(r.kind),
+              r.kind === 'FULL'
+                ? { num: true, text: r.note }
+                : { num: true, text: '·', dim: true },
+              r.kind === 'FULL'
+                ? { num: true, text: r.instrument }
+                : { num: true, text: '·', dim: true },
+              { num: true, text: '0x' + hex2(r.volByte) + (r.undefinedBits ? ' !' : '') },
+              { num: true, text: r.volume },
+              { num: true, text: r.repeat },
+              { num: true, text: r.span }
+            ];
+          });
         } else if (rowSize === 2) {
           headers = [
             { label: '#', num: true }, { label: 'Note', num: true }, { label: 'Repeat', num: true }
