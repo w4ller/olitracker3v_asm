@@ -602,6 +602,7 @@ oliv3_NextRow:
 
         LDA     ,X+
         STA     <oliv3_tempVol0
+        BMI     oliv3_volOnly0        ; bit 7 set = volume-only record (keep note/phase)
 
         LDB     ,X+
         STB     <oliv3_repeatCnt0
@@ -638,6 +639,20 @@ oliv3_NextRow:
 
         BRA     oliv3_doneCh0
 
+oliv3_volOnly0:
+        ; Volume-only record: wavetable, frequency and phase are inherited
+        ; from the running note. A still holds the raw volume byte (bit 7 set).
+        LDB     ,X+
+        STB     <oliv3_repeatCnt0
+        STX     <oliv3_patternPtr0
+
+        ANDA    #$0F
+        LDB     #22
+        MUL
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase0
+        BRA     oliv3_doneCh0
+
 oliv3_skipRead0:
         DEC     <oliv3_repeatCnt0
 
@@ -658,6 +673,7 @@ oliv3_doneCh0:
 
         LDA     ,X+
         STA     <oliv3_tempVol1
+        BMI     oliv3_volOnly1        ; bit 7 set = volume-only record (keep note/phase)
 
         LDB     ,X+
         STB     <oliv3_repeatCnt1
@@ -694,6 +710,20 @@ oliv3_doneCh0:
 
         BRA     oliv3_doneCh1
 
+oliv3_volOnly1:
+        ; Volume-only record: wavetable, frequency and phase are inherited
+        ; from the running note. A still holds the raw volume byte (bit 7 set).
+        LDB     ,X+
+        STB     <oliv3_repeatCnt1
+        STX     <oliv3_patternPtr1
+
+        ANDA    #$0F
+        LDB     #22
+        MUL
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase1
+        BRA     oliv3_doneCh1
+
 oliv3_skipRead1:
         DEC     <oliv3_repeatCnt1
 
@@ -714,6 +744,7 @@ oliv3_doneCh1:
 
         LDA     ,X+
         STA     <oliv3_tempVol2
+        BMI     oliv3_volOnly2        ; bit 7 set = volume-only record (keep note/phase)
 
         LDB     ,X+
         STB     <oliv3_repeatCnt2
@@ -748,6 +779,20 @@ oliv3_doneCh1:
         CLR     <oliv3_phase2
         CLR     <oliv3_phase2+1
 
+        BRA     oliv3_doneCh2
+
+oliv3_volOnly2:
+        ; Volume-only record: wavetable, frequency and phase are inherited
+        ; from the running note. A still holds the raw volume byte (bit 7 set).
+        LDB     ,X+
+        STB     <oliv3_repeatCnt2
+        STX     <oliv3_patternPtr2
+
+        ANDA    #$0F
+        LDB     #22
+        MUL
+        ADDD    <oliv3_volPtr
+        STD     <oliv3_volBase2
         BRA     oliv3_doneCh2
 
 oliv3_skipRead2:
@@ -883,6 +928,6 @@ oliv3_songFinished:    RMB 1
 ; ---------------------------------------------------------------------------
         ORG     $6000
 SONGDATA:
-        INCLUDEBIN "barbarianintro0.6.bin"
+        INCLUDEBIN "provafade.bin"
 
         END     oliv3_START
