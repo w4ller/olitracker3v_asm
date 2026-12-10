@@ -145,6 +145,17 @@
    on 124294 is **+76 ppm** (+0.0076 %); Exact mode rounds to the same spr 779
    and is ~0.045 % low at 120 BPM from integer rounding.
 
+## Open (2026-12-10) — two post-freeze regressions diagnosed, **not fixed**
+
+`memory-bank/regressions-2026-12-10.md` holds the evidence. Short version: the
+0x03 exporter is fine (bit 7 set on all 30 fade rows; it was invisible in the
+inspector, which printed `volbyte & 0x0F`) and the silent rebuild comes from the
+`INCLUDEBIN` payload `provafade.bin` not being a TH3 file at all (the player then
+parses `orderPtr` `$200E`, `dirPtr` `$3812`, `I = 0`). Next actions: regenerate
+the payload, then add a payload-validation check to `tests/run_tests.py`
+(`inspect.js <payload> --quiet` → exit 0). No fix was applied and nothing was
+pushed.
+
 ## Active decisions / constraints
 
 - The memory bank lives only in `olitracker3v_asm/`; nothing is added to

@@ -49,6 +49,13 @@
   views, wavetable & sample canvases, and a section-highlighted hex dump.
   Synthetic fixtures: `tools/inspector/testdata/sample-v0{3,4,5}.bin`
   (329 / 360 / 809 bytes).
+- **`tools/inspector/inspect.js`** — dependency-free headless CLI over the same
+  parser. Single-file report (`--channel N`, `--quiet`) and
+  `--diff a.bin b.bin [--limit N]`; for 0x03 it decodes bit 7 of the volume byte
+  (`FULL` / `VOLONLY` / `PAUSE`, per-channel runs) and names the differing field
+  of every record. Exit codes 0 identical, 1 differences, 2 not inspectable.
+  `tools/inspector/test_inspector.js` (37 checks) runs from
+  `tests/run_tests.py`; usage in `tests/README.md`.
 - Build tooling wired in `.vscode/tasks.json` (`asm6809`).
 
 ## What is missing
@@ -115,3 +122,24 @@
 | v0x05 | `thomsonBin3chSimple.cpp` | `main_simple.asm` | Working |
 | v0x06 | `thomsonBin2ch1pcmFx.cpp` | `main_pcm_loop_fx06.asm` | Working (2ch+1pcm with fx; banked fine-pitch table built at runtime, no container change) |
 | legacy | `thomsonBin.cpp` | — | DEPRECATED: no `TH3` magic, no player |
+
+## Open diagnosis — post-freeze regressions (2026-12-10)
+
+Full evidence in `memory-bank/regressions-2026-12-10.md`. Diagnosis only: no
+player, exporter or project change.
+
+- **Volume-only fade "missing" from the 0x03 export — not an exporter defect.**
+  A fresh `export_with_report()` of `provafade.olt` is byte-identical to
+  `provafade_v03.bin` (`8e3898e3…`) and sets bit 7 on all 30 fade rows; the flag
+  was *invisible* because the inspector printed `volbyte & 0x0F`. Rows 16..31 and
+  48..63 carry an explicit `C-4` in the project, so their re-attack is by design.
+- **Silence after the rebuild — the `INCLUDEBIN` payload is not a TH3 file.**
+  `main.asm` rebuilds byte-identically (`346c178e…`), but `provafade.bin`
+  (908 B, untracked) is a section dump: 12-byte non-TH3 prefix + 128 five-byte
+  cells + the 256-byte wavetable. The player therefore gets `orderPtr` `$200E`
+  (64K wrap), `dirPtr` `$3812` inside its own code, `totalPatSize` 0, `I = 0`
+  (wave bases never installed) and 97 samples per row.
+- **Nothing validates `INCLUDEBIN` payloads.** Recommended guard: parse every
+  payload with `node tools/inspector/inspect.js <file> --quiet` and require
+  exit 0 / `errors (0): none`.
+
