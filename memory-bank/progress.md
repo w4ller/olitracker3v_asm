@@ -112,6 +112,13 @@
   22-byte volume block with the raw wave byte, so values above 21 read past it.
   The committed generated fixtures use `WAVE_MAX` (21) and an spr with a whole
   BPM (2026 = BPM 46) so the Rust importer can round-trip them.
+- **Stale exports are invisible until the bytes are inspected.** The 0x04
+  exporter did not carry the volume-only flag, so `provafade_v04.bin` had 30
+  fade rows encoded as plain full records (bit 7 clear) and re-attacked on
+  every fade step. The old inspector printed `volbyte & 0x0F`, which hid the
+  missing flag; the new record table (`volbyte` + `kind`) and `--diff`
+  (`VOLONLY flag set / cleared`) surfaced it. Always diff a re-export against
+  the previous build and inspect the raw volume byte, not just the masked level.
 
 ## Status summary
 

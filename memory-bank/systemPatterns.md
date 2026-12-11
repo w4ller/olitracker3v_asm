@@ -73,6 +73,24 @@ position. All multi-byte values are **big-endian**.
   - Channel 2: `(noteByte, sampleIdx|0x80, volIdx, repeat)` where bit 7 of the
     second byte selects wavetable (`1`) vs PCM sample (`0`). `noteByte` uses
     `0xFF` = keep, `0x60` = note off.
+
+## Volume-only extension (0x03 and 0x04)
+
+Bit 7 of the volume-index byte is the **volume-only** flag on channels 0/1:
+the player re-points only the volume-table base (`volBase`) and keeps the
+wavetable base, frequency counter and phase accumulator, so a fade does not
+re-attack the running note. The flag is **carried across hold rows** (volume
+cell, no explicit note/instrument, active note) so the whole fade merges into
+one volume-only record; an explicit note (even the same one) clears it and
+still retriggers.
+
+- **0x03**: always carried (no variant bump; songs with no fade rows are
+  byte-identical). Decoded by `main.asm` (`oliv3_volOnly0/1/2`).
+- **0x04**: carried by the exporter on channels 0/1, mirroring 0x03.
+  **Channel 2 (PCM) is never flagged**: bit 7 of its volume byte is raw data
+  that the player multiplies by 22 to index the volume table, so it must be
+  shown unmasked and never interpreted as a flag. Decoded by
+  `main_pcm_loop.asm` (`oliv3_volOnly0/1`).
 - **v0x05**: 2 bytes = `(noteIdx, repeat)`.
 
 ## Section ordering (TH3 formats, after the header)
