@@ -260,6 +260,16 @@ oliv3_wavesDone:
         CLR     <oliv3_phase2hi
         CLR     <oliv3_phase2hi+1
 
+        ; sampleBase2/sampleLen2 are not reloaded on a "keep" (0xFF) PCM
+        ; record, so with S = 0 they would stay at power-on garbage and the
+        ; DAC loop would read sample bytes out of bounds. Zero them at
+        ; startup like the other phase/frequency state: a S = 0 song then
+        ; plays silence on ch2 instead of garbage.
+        CLR     <oliv3_sampleBase2
+        CLR     <oliv3_sampleBase2+1
+        CLR     <oliv3_sampleLen2
+        CLR     <oliv3_sampleLen2+1
+
                 CLR     <oliv3_ch2Mode
         CLR     <oliv3_phase2w
         CLR     <oliv3_phase2w+1
