@@ -1,0 +1,63 @@
+# songs/manifest.txt - the contract for the committed TH3 test songs.
+#
+# One [song <file>] block per variant; see songs/README.md for the story.
+# Every line is `key value`; `#` starts a comment and blank lines are ignored.
+#
+#   variant        TH3 variant byte stored at offset 3 of the file (hex)
+#   player         player source in the repository root that embeds the file
+#   source         .olt source under songs/, or `none` when there is none
+#   size           exact file size in bytes (decimal)
+#   sha256         SHA-256 of the file (checked by tests/run_tests.py)
+#   round_trip     `identical` = the Rust importer must report
+#                  RoundTrip::Identical and re-export the same bytes;
+#                  `unchecked` = no Rust importer exists for that variant
+#   allow_warning  importer warning text that is expected, matched as a
+#                  substring of one warning; repeatable. Any other warning fails
+#                  the conformance test.
+#   description    one-line summary of what the song exercises
+#
+# Changing a byte, a size or a hash here is a deliberate act: the Rust
+# conformance test and tests/run_tests.py both fail when the file and this
+# contract disagree.
+
+manifest_version 1
+
+[song test_v03.bin]
+variant 0x03
+player main.asm
+source src/test_v03.olt
+size 1337
+sha256 94cedfcea2f0455501f77a34cd47efd10a194d99e879593644381567485f2a1f
+round_trip identical
+allow_warning the song name, author, rows per beat (4) and per-instrument default volume (15) are not stored in the file and were defaulted
+description 3 wavetable channels: square melody fading 15->0, saw bass, triangle pad stepped 15/12/8/5
+
+[song test_v04.bin]
+variant 0x04
+player main_pcm_loop.asm
+source src/test_v04.olt
+size 1262
+sha256 505dbc9c0f6fa90635f54984b3a633b1f9972319dc36b940e48f95b55de0e233
+round_trip identical
+allow_warning the song name, author, rows per beat (4) and per-instrument default volume (15) are not stored in the file and were defaulted
+allow_warning the header stores no sample rate
+description 2 fading wavetable channels + PCM one-shot and looped sample, then a note-off
+
+[song test_v05.bin]
+variant 0x05
+player main_simple.asm
+source src/test_v05.olt
+size 907
+sha256 364e76ec224ffdd82f37f0fd15e714ea4aae13c74ed43f277ab64260755afb56
+round_trip identical
+allow_warning the song name, author, rows per beat (4) and per-instrument default volume (15) are not stored in the file and were defaulted
+description 3 channels, one fixed instrument each (square, saw, triangle), no volume column
+
+[song test_v06_fx.bin]
+variant 0x06
+player main_pcm_loop_fx06.asm
+source none
+size 3829
+sha256 4da4d2f58730ad4fe1772db63c96b944380948c244f2e9b14cd2ef8d4ce51434
+round_trip unchecked
+description experimental fx song: arpeggio + slide + volume fade, 11 bytes inside its $3100..$3FFF window

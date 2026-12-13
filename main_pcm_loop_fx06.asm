@@ -2419,6 +2419,16 @@ oliv3_fineCnt:         RMB 1          ; 32 fractions per note
 ; ---------------------------------------------------------------------------
         ORG     $3100
 SONGDATA:
-        INCLUDEBIN "progidi.bin"
+; The song is the last thing in the image and must stay inside the $3100..$3FFF
+; window. By default the committed test song under songs/ is embedded (see
+; songs/README.md), so a clean clone builds. A local song overrides it: put it
+; at songs_local/main_pcm_loop_fx06.bin (git-ignored) and build with
+; `asm6809 -d LOCAL_SONG=1 main_pcm_loop_fx06.asm` (lwasm: `-DLOCAL_SONG=1`).
+; LOCAL_SONG is undefined by default, so a plain build always uses songs/.
+        IF      LOCAL_SONG
+        INCLUDEBIN "songs_local/main_pcm_loop_fx06c.bin"
+        ELSE
+        INCLUDEBIN "songs/test_v06_fx.bin"
+        ENDIF
 
         END     oliv3_START

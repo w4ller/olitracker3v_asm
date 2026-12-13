@@ -116,3 +116,78 @@ The Rust test suite keeps a copy of the same four files under
 `olitracker/core/tests/fixtures/` (cargo tests do not read across checkouts).
 `tests/run_tests.py` compares the two directories whenever the sibling checkout
 is present, so the copies cannot silently diverge.
+
+## v0x04 fixtures (2 wavetable channels + 1 PCM channel)
+
+`tools/inspector/fixtures/` holds the 0x04 reference set. It lives next to the
+inspector instead of in `tests/fixtures/` so the mirrored 0x03 set above stays
+untouched (the Rust checkout compares that directory entry by entry). Both files
+are written by `tools/gen_th3_v04.py`, which mirrors
+`furnace .../thomson/thomsonBin2ch1pcm.cpp` and `olitracker
+core/src/th3.rs` (`scan_v04` / `encode_pattern_v04` / `compress_pattern`).
+
+| File | Size | What it is |
+|------|------|------------|
+| `fade_hw_v04.bin` | 894 B | The `fade_hw_v03.bin` song re-exported as 0x04, **with** the bit-7 extension on channels 0/1 (30 flagged records, the same two runs `rows 1..15` and `rows 33..63`) and a 2-record PCM channel using the generated 32-byte one-shot sample. |
+| `plain_v04.bin` | 894 B | The same file with every flag cleared: what both 0x04 exporters write today, i.e. 48 FULL records and no fade at all. |
+
+The two files differ **only** in bit 7 of the volume byte of the 30 flagged
+records, so `--diff plain_v04.bin fade_hw_v04.bin` reports 30 `VOLONLY flag set`
+differences (`30 difference(s)` in total) and nothing else.
+
+`python3 tools/gen_th3_v04.py --check tools/inspector/fixtures` verifies the
+committed bytes; `tests/run_tests.py` runs it and also checks the `TH3\x04`
+magic.
+
+### Reading a 0x04 file
+
+- **Channels 0/1** are decoded exactly like 0x03: bit 7 of the volume byte is the
+  volume-only flag, the low nibble is the volume index, bits 6..4 must read 0.
+  `main_pcm_loop.asm` tests bit 7 before it resolves the volume pointer, so the
+  same `FULL` / `VOLONLY` / `PAUSE` classification and the same flagged-run
+  report apply.
+- **Channel 2 is PCM** and has *no* volume-only bit: the player multiplies the
+  raw volume byte by 22 to index the volume table, so the inspector reports the
+  record as `PCM`, shows the byte unmasked (`!` marks the high nibble) and
+  classifies every record as PCM instead of FULL / VOLONLY / PAUSE. Its records
+  are `(noteByte, sampleByte, volIdx, repeat)` where `0xFF` = keep the running
+  note, `0x60` = note off, and bit 7 of the second byte selects a wavetable
+  (`1`) or a PCM sample index (`0`).
+- The aux blocks on top of the 0x03 layout are `pcmFreqTable` (16.16 increment,
+  low word first), `sampleDir` (offset / length / loopStart, `0xFFFF` = one
+  shot) and `sampleData`.
+
+Known cross-variant calibrations (they are not defects): the frequency
+reference is `0x0569` for 0x03 and `0x06BD` for 0x04, and the PCM player's row
+budget is 622 samples/row against the wavetable player's 775, so
+`--diff provafade_v03.bin provafade_v04.bin` reports a tempo difference and the
+PCM channel while the 30 wavetable fade records differ only by their flag bit.
+
+## Committed test songs (`songs/`)
+
+`songs/` holds one listenable, round-trippable TH3 song per player variant
+(`test_v03.bin`, `test_v04.bin`, `test_v05.bin`, `test_v06_fx.bin`) plus their
+`.olt` sources under `songs/src/`. Every player embeds its song with
+`INCLUDEBIN`, so a clean clone assembles without any external file.
+`songs/README.md` explains what each song exercises and how to rebuild it.
+
+`songs/manifest.txt` is the contract, and `tests/run_tests.py` enforces it here:
+
+- one `[song <file>]` block per song: variant byte, embedding player, `.olt`
+  source, exact size and SHA-256;
+- `test_songs_manifest` checks the `TH3` magic and variant byte, the size, the
+  SHA-256, that the source exists, that the player's `INCLUDEBIN` really points
+  at `songs/<file>`, and that no stray `.bin` sits in `songs/`;
+- `test_players_assemble` assembles all four players with `asm6809` (skipped
+  when the tool is absent) and checks that each image *ends* with its song
+  bytes, i.e. that the `INCLUDEBIN` really lands at `SONGDATA`.
+
+The round-trip verdict (`RoundTrip::Identical`, i.e. re-export byte-identical)
+needs the Rust importer, so it is enforced by `olitracker`
+`core/tests/songs_conformance.rs`, which reads the same manifest and rejects any
+importer warning outside the block's `allow_warning` lines.
+
+Personal songs never enter git: they live in `songs_local/` (git-ignored) and
+are embedded with `asm6809 -d LOCAL_SONG=1 <player>.asm`. Without the define the
+build always uses the committed song.
+

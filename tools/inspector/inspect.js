@@ -7,14 +7,16 @@
  * with another .bin record by record (`--diff`), which is how two exporters
  * are compared for the same song.
  *
- * For 0x03 every record is decoded as
+ * For 0x03 (and 0x04 channels 0/1, which main_pcm_loop.asm decodes the same
+ * way) every record is decoded as
  *
  *     FULL      a note is loaded (an attack: wavetable/frequency/phase reset)
  *     VOLONLY   bit 7 of the volume byte: volume change only, no attack
  *     PAUSE     the note index resolves to frequency 0
  *
  * and the flagged records are grouped into runs so the rows a fade (and its
- * hold) covers are visible at a glance.
+ * hold) covers are visible at a glance. The 0x04 PCM channel (2) has no flag
+ * bit, so its records are printed as stored (`PCM`).
  *
  * Usage:
  *     node tools/inspector/inspect.js <file.bin> [--channel N] [--quiet]
@@ -113,9 +115,11 @@ function printOrders(result) {
   });
 }
 
-/* One table row per record, 0x03 only: the volume byte is split into the
- * flag, the 4-bit index and the unused bits. */
-function printRecordsV03(result, onlyChannel) {
+/* One table row per record: the volume byte is split into the flag, the 4-bit
+ * index and the unused bits. Used for 0x03 and for 0x04 channels 0/1; the 0x04
+ * PCM channel goes through the same loop but is labelled `PCM` and its note /
+ * sample bytes are printed as the sentinels the player reads. */
+function printRecordsVolumeOnly(result, onlyChannel) {
   const out = [];
 
   for (let ch = 0; ch < 3; ch++) {
@@ -123,7 +127,12 @@ function printRecordsV03(result, onlyChannel) {
     const summary = result.volumeOnly.channels[ch];
     out.push('');
     out.push('-- channel ' + ch + ' — ' + summary.patterns + ' pattern(s), ' +
-      summary.records + ' record(s), ' + summary.rows + ' row(s) --');
+      summary.records + ' record(s), ' + summary.rows + ' row(s)' +
+      (summary.pcm ? ', PCM: no volume-only decode' : '') + ' --');
+    if (summary.pcm) {
+      out.push('    note: keep = 0xFF (keep running note) · off = 0x60 (note off) ' +
+        '· else note index · smp: P = PCM sample, W = wavetable');
+    }
 
     for (let pi = 0; pi < result.patternData[ch].length; pi++) {
       const pattern = result.patternData[ch][pi];
@@ -132,10 +141,18 @@ function printRecordsV03(result, onlyChannel) {
         hex4(pattern.offset) + '), ' + pattern.length + ' record(s), ' +
         pattern.totalRows + ' row(s) when played');
       out.push('    ' + pad('#', 4) + pad('row', 5) + pad('kind', 9) +
-        pad('note', 6) + pad('ins', 5) + pad('volbyte', 9) + pad('vol', 5) +
-        pad('rep', 5) + pad('rows', 6) + 'bytes');
+        pad('note', 6) + pad(summary.pcm ? 'smp' : 'ins', 5) + pad('volbyte', 9) +
+        pad('vol', 5) + pad('rep', 5) + pad('rows', 6) + 'bytes');
       for (let ri = 0; ri < pattern.records.length; ri++) {
         const r = pattern.records[ri];
+        if (summary.pcm) {
+          out.push('    ' + pad(ri, 4) + pad(r.startRow, 5) + pad(r.kind, 9) +
+            pad(pcmNoteLabel(r.note), 6) +
+            pad((r.wavetableMode ? 'W' : 'P') + r.insOrSample, 5) +
+            pad('0x' + hex2(r.volByte), 9) + pad(r.volume, 5) +
+            pad(r.repeat, 5) + pad(r.span, 6) + bytes(r.raw));
+          continue;
+        }
         const silent = r.kind !== 'FULL';
         out.push('    ' + pad(ri, 4) + pad(r.startRow, 5) + pad(r.kind, 9) +
           pad(silent ? '·' : hex2(r.note), 6) +
@@ -148,6 +165,14 @@ function printRecordsV03(result, onlyChannel) {
   return out;
 }
 
+/* 0x04 channel 2 note byte: 0xFF keeps the running note, 0x60 is a note off,
+ * anything else is the note-table index the record triggers. */
+function pcmNoteLabel(n) {
+  if (n === 0xFF) return 'keep';
+  if (n === 0x60) return 'off';
+  return hex2(n);
+}
+
 function printRuns(result, onlyChannel) {
   const out = [];
   out.push('');
@@ -158,6 +183,11 @@ function printRuns(result, onlyChannel) {
     if (onlyChannel !== null && ch !== onlyChannel) continue;
     const s = result.volumeOnly.channels[ch];
     out.push('');
+    if (s.pcm) {
+      out.push('   channel ' + ch + ': ' + s.records + ' PCM record(s), ' +
+        s.rows + ' rows — bit 7 is not a flag here (raw volume byte)');
+      continue;
+    }
     out.push('   channel ' + ch + ': ' + s.records + ' record(s) → ' + s.full +
       ' FULL, ' + s.flagged + ' VOLONLY, ' + s.pause + ' PAUSE (' + s.rows + ' rows)');
     if (!s.runs.length) {
@@ -174,7 +204,8 @@ function printRuns(result, onlyChannel) {
   const t = result.volumeOnly.totals;
   out.push('');
   out.push('   total: ' + t.records + ' record(s) → ' + t.full + ' FULL, ' +
-    t.flagged + ' VOLONLY, ' + t.pause + ' PAUSE (' + t.rows + ' rows)');
+    t.flagged + ' VOLONLY, ' + t.pause + ' PAUSE' +
+    (t.pcm ? ', ' + t.pcm + ' PCM' : '') + ' (' + t.rows + ' rows)');
   out.push('   flagged records: ' + (result.volumeOnly.anyFlagged ? 'yes' : 'none'));
   return out;
 }
@@ -195,7 +226,8 @@ function printStructureOnly(result) {
     });
   }
   out.push('');
-  out.push('note: the volume-byte decode is 0x03 only (bit 7 of the volume byte)');
+  out.push('note: the volume-byte decode covers 0x03 and 0x04 (bit 7 of the ' +
+    'volume byte; 0x04 channel 2 is PCM and has no flag bit)');
   return out;
 }
 
@@ -221,10 +253,10 @@ function report(file, options) {
   lines.push.apply(lines, printOrders(result));
   lines.push('structure    OK');
 
-  if (result.variant === 0x03 && !options.quiet) {
-    lines.push.apply(lines, printRecordsV03(result, options.channel));
+  if ((result.variant === 0x03 || result.variant === 0x04) && !options.quiet) {
+    lines.push.apply(lines, printRecordsVolumeOnly(result, options.channel));
     lines.push.apply(lines, printRuns(result, options.channel));
-  } else if (result.variant === 0x03) {
+  } else if ((result.variant === 0x03 || result.variant === 0x04) && result.volumeOnly) {
     lines.push.apply(lines, printRuns(result, options.channel));
   } else {
     lines.push.apply(lines, printStructureOnly(result));
@@ -252,10 +284,22 @@ function sameArray(a, b) {
   return true;
 }
 
+/* "N flagged record(s) covering M row(s)", for the informational diff line. */
+function summarizeVolumeOnly(result) {
+  const t = result.volumeOnly.totals;
+  let rows = 0;
+  result.volumeOnly.channels.forEach(function (c) {
+    c.runs.forEach(function (run) { rows += run.rows; });
+  });
+  return t.flagged + ' flagged record(s) covering ' + rows + ' row(s)';
+}
+
 /* Decode a one-byte difference using the field the byte holds, so a diff line
  * says "VOLONLY flag set" instead of just two hex values. */
 function describeByte(variant, ch, index, a, b) {
-  if (variant === 0x03 && index === 2) {
+  /* 0x03 and the 0x04 wavetable channels share the record layout. */
+  const volumeOnlyRecord = variant === 0x03 || (variant === 0x04 && ch < 2);
+  if (volumeOnlyRecord && index === 2) {
     const parts = [];
     const fa = (a & 0x80) !== 0;
     const fb = (b & 0x80) !== 0;
@@ -266,10 +310,24 @@ function describeByte(variant, ch, index, a, b) {
     if (!parts.length) parts.push('undefined bits changed');
     return parts.join(', ');
   }
-  if (variant === 0x03 && index === 0) return 'note byte ' + hex2(a) + ' → ' + hex2(b);
-  if (variant === 0x03 && index === 1) return 'instrument ' + hex2(a) + ' → ' + hex2(b);
-  if (variant === 0x03 && index === 3) return 'repeat ' + a + ' → ' + b;
+  if (volumeOnlyRecord && index === 0) return 'note byte ' + hex2(a) + ' → ' + hex2(b);
+  if (volumeOnlyRecord && index === 1) return 'instrument ' + hex2(a) + ' → ' + hex2(b);
+  if (volumeOnlyRecord && index === 3) return 'repeat ' + a + ' → ' + b;
+  if (variant === 0x04 && ch === 2 && index === 2) {
+    /* PCM: the byte is the volume row index as stored, bit 7 included. */
+    const parts = [];
+    if ((a & 0x0F) !== (b & 0x0F)) {
+      parts.push('volume ' + (a & 0x0F) + ' → ' + (b & 0x0F));
+    }
+    if (((a ^ b) & 0xF0) !== 0) {
+      parts.push('undefined high bits 0x' + hex2(a & 0xF0) + ' → 0x' + hex2(b & 0xF0) +
+        ' (no VOLONLY bit on the PCM channel)');
+    }
+    return parts.length ? parts.join(', ') : 'volume byte';
+  }
+  if (variant === 0x04 && ch === 2 && index === 0) return 'note byte ' + hex2(a) + ' → ' + hex2(b);
   if (variant === 0x04 && ch === 2 && index === 1) return 'sample/wavetable byte';
+  if (variant === 0x04 && ch === 2 && index === 3) return 'repeat ' + a + ' → ' + b;
   if (variant === 0x06 && index === 3) return 'fxType ' + hex2(a) + ' → ' + hex2(b);
   if (variant === 0x06 && index === 4) return 'fxParam ' + hex2(a) + ' → ' + hex2(b);
   if (variant === 0x06 && index === 5) return 'repeat ' + a + ' → ' + b;
@@ -436,6 +494,14 @@ function diff(aFile, bFile, options) {
   }
   out.push(dd.length ? dd.join('\n') : '  directory: identical');
   differences += dd.length;
+
+  /* Informational: how many records carry the volume-only flag in each file.
+   * This is what a 0x03 / 0x04 export pair of the same song most often differs
+   * by, so it is printed even when the records below are identical. */
+  if (a.volumeOnly && b.volumeOnly) {
+    out.push('  volume-only: A ' + summarizeVolumeOnly(a) + ' · B ' +
+      summarizeVolumeOnly(b));
+  }
 
   const rd = [];
   let compared = 0;

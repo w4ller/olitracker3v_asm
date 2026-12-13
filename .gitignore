@@ -4,3 +4,10 @@
 .lh/
 
 .vscode/
+
+__pycache__/
+
+# Songs embedded with `asm6809 -d LOCAL_SONG=1` are personal and never committed;
+# the committed test songs live in songs/ (see songs/README.md).
+songs_local/
+

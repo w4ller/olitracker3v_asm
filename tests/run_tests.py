@@ -11,18 +11,27 @@ The authoritative Rust-side tests (exporter emit rule, importer decode, player
 phase continuity) live in olitracker core/tests/volume_only.rs and run against
 the same fixtures.
 
+The committed test songs in songs/ are checked here as well: their size,
+SHA-256 and variant byte against songs/manifest.txt, that each player embeds its
+song, and that all four players still assemble with asm6809 and end with those
+bytes. The round-trip verdict itself is checked by the Rust conformance test
+(olitracker core/tests/songs_conformance.rs), which cannot run from here.
+
 Usage:
     python3 tests/run_tests.py
 """
 
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIX = os.path.join(HERE, "fixtures")
 ROOT = os.path.dirname(HERE)
+SONGS = os.path.join(ROOT, "songs")
 
 FAILS = []
 
@@ -173,6 +182,25 @@ def test_generator_is_reproducible():
           r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", " | "))
 
 
+def test_v04_generator_is_reproducible():
+    print("0x04 inspector fixtures (tools/inspector/fixtures)")
+    fix04 = os.path.join(ROOT, "tools", "inspector", "fixtures")
+    gen = os.path.join(ROOT, "tools", "gen_th3_v04.py")
+    r = subprocess.run([sys.executable, gen, "--check", fix04],
+                       capture_output=True, text=True)
+    check("gen_th3_v04.py --check matches the committed bytes",
+          r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", " | "))
+    for name in ("fade_hw_v04.bin", "plain_v04.bin"):
+        path = os.path.join(fix04, name)
+        try:
+            with open(path, "rb") as fh:
+                head = fh.read(4)
+        except OSError as exc:
+            check("%s is present" % name, False, str(exc))
+            continue
+        check("%s is a TH3 0x04 file" % name, head == b"TH3\x04", repr(head))
+
+
 def test_inspector():
     print("tools/inspector (volume-byte decode + --diff)")
     node = shutil.which("node")
@@ -208,9 +236,133 @@ def test_olitracker_copies_are_in_sync():
         check("%s matches" % name, here == there)
 
 
+def parse_manifest(path):
+    """Parse songs/manifest.txt into a list of (song file, {key: value}).
+
+    `allow_warning` may repeat and collects into a list; every other key keeps
+    its last value. Keys outside a `[song ...]` block (`manifest_version`) are
+    ignored, so the header can grow without breaking the parser.
+    """
+    songs = []
+    current = None
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                kind, _, name = line[1:-1].strip().partition(" ")
+                if kind.lower() != "song":
+                    raise ValueError("unknown section %r" % line)
+                current = {}
+                songs.append((name.strip(), current))
+                continue
+            if current is None:
+                continue
+            key, _, value = line.partition(" ")
+            key = key.strip().lower()
+            value = value.strip()
+            if key == "allow_warning":
+                current.setdefault(key, []).append(value)
+            else:
+                current[key] = value
+    return songs
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def test_songs_manifest():
+    print("songs/manifest.txt (contract for the committed test songs)")
+    if not os.path.isdir(SONGS):
+        print("  skip (no songs/ directory)")
+        return
+    try:
+        songs = parse_manifest(os.path.join(SONGS, "manifest.txt"))
+    except (OSError, ValueError) as exc:
+        check("manifest parses", False, str(exc))
+        return
+    names = [name for name, _ in songs]
+    check("manifest covers the four variants",
+          names == ["test_v03.bin", "test_v04.bin", "test_v05.bin",
+                    "test_v06_fx.bin"], str(names))
+    for name, fields in songs:
+        path = os.path.join(SONGS, name)
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError as exc:
+            check("%s is present" % name, False, str(exc))
+            continue
+        variant = int(fields.get("variant", "0x00"), 16)
+        check("%s is TH3 variant 0x%02X" % (name, variant),
+              data[:3] == b"TH3" and data[3] == variant, repr(data[:4]))
+        check("%s has the declared size" % name,
+              len(data) == int(fields.get("size", "-1")), str(len(data)))
+        check("%s has the declared SHA-256" % name,
+              sha256_of(path) == fields.get("sha256"),
+              "manifest says %s" % fields.get("sha256"))
+        source = fields.get("source", "none")
+        if source != "none":
+            check("%s source %s is present" % (name, source),
+                  os.path.isfile(os.path.join(SONGS, source)))
+        player = fields.get("player", "")
+        try:
+            with open(os.path.join(ROOT, player), "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as exc:
+            check("%s player %s is present" % (name, player), False, str(exc))
+            continue
+        check("%s is embedded by %s" % (name, player),
+              'INCLUDEBIN "songs/%s"' % name in text)
+    known = dict(songs)
+    stray = sorted(f for f in os.listdir(SONGS)
+                   if f.endswith(".bin") and f not in known)
+    check("every song binary is in the manifest", not stray, str(stray))
+
+
+def test_players_assemble():
+    print("players assemble with the committed songs (asm6809)")
+    exe = shutil.which("asm6809")
+    if not exe:
+        print("  skip (asm6809 not found)")
+        return
+    if not os.path.isdir(SONGS):
+        print("  skip (no songs/ directory)")
+        return
+    songs = parse_manifest(os.path.join(SONGS, "manifest.txt"))
+    tmp = tempfile.mkdtemp(prefix="olitracker-songs-")
+    try:
+        for name, fields in songs:
+            player = fields.get("player", "")
+            out = os.path.join(tmp, player + ".bin")
+            r = subprocess.run([exe, os.path.join(ROOT, player), "-o", out],
+                               capture_output=True, text=True, cwd=ROOT)
+            if r.returncode != 0:
+                detail = " | ".join((r.stdout + r.stderr).strip().splitlines()[-2:])
+                check("%s assembles" % player, False, detail)
+                continue
+            check("%s assembles" % player, True)
+            with open(out, "rb") as fh:
+                image = fh.read()
+            with open(os.path.join(SONGS, name), "rb") as fh:
+                song = fh.read()
+            check("%d-byte image ends with %s" % (len(image), name),
+                  image.endswith(song))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for fn in (test_fade_demo, test_retrig_demo, test_rle_edge,
                test_fade_hw, test_generator_is_reproducible,
+               test_v04_generator_is_reproducible,
+               test_songs_manifest, test_players_assemble,
                test_inspector, test_olitracker_copies_are_in_sync):
         fn()
         print()

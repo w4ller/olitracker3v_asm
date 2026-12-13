@@ -150,20 +150,37 @@ to absolute addresses by the player at startup.
 
 ## Building
 
-1. In Furnace, compose using 3 channels and AMIGA/wavetable instruments,
-   then export with the exporter matching your target player
-   (`thomsonBin3ch` → `main.asm`, `thomsonBin2ch1pcm` → `main_pcm_loop.asm`,
-   `thomsonBin3chSimple` → `main_simple.asm`).
-2. Place the binary next to the player and update the filename in its
-   `INCLUDEBIN`, e.g. for `main.asm`:
-   ```asm
-   SONGDATA:
-           INCLUDEBIN "barbarianintro0.6.bin"
+1. Every player already embeds a working test song, so a clean clone builds
+   and plays something (see [`songs/README.md`](songs/README.md) for what each
+   test song covers):
    ```
-3. Assemble with [LWTools](http://www.lwtools.ca/) (`lwasm`), e.g.:
+   asm6809 main.asm -o main.bin                    # or the VS Code build task
+   asm6809 main_pcm_loop.asm -o main_pcm_loop.bin
+   asm6809 main_simple.asm -o main_simple.bin
+   asm6809 main_pcm_loop_fx06.asm -o main_pcm_loop_fx06.bin
    ```
-   lwasm --6809 --raw -o player.bin main.asm
+2. To play your own song, export it with the Furnace exporter matching your
+   player (`thomsonBin3ch` → `main.asm`, `thomsonBin2ch1pcm` →
+   `main_pcm_loop.asm`, `thomsonBin3chSimple` → `main_simple.asm`) and either
+   point the player's `INCLUDEBIN` at it, or keep the tree clean: drop the
+   `.bin` into `songs_local/<player>.bin` (git-ignored) and define
+   `LOCAL_SONG`:
    ```
+   asm6809 -d LOCAL_SONG=1 main.asm -o main.bin    # embeds songs_local/main.bin
+   ```
+   Without the define the build always embeds the committed test song in
+   `songs/`, so the default image stays reproducible.
+3. The VS Code build task uses `asm6809`, which is also what the test suite
+   builds with. With [LWTools](http://www.lwtools.ca/) (`lwasm`) define the
+   conditional explicitly: an undefined symbol in an `IF` is an error there
+   (asm6809 treats it as 0).
+   ```
+   lwasm --6809 --raw -DLOCAL_SONG=0 -o player.bin main.asm
+   lwasm --6809 --raw -DLOCAL_SONG=1 -o player.bin main.asm   # local song
+   ```
+   The players place sections at several `ORG`s (code, tables, song data), and
+   `lwasm --raw` only emits a contiguous range, so use `asm6809` for a full
+   image.
 4. Run on real hardware or in the [DCmoto](http://dcmoto.free.fr/) emulator
    (MO6 / PC128 mode), jumping to the entry point (`$3000` for `main.asm`,
    `$2100` for `main_pcm_loop.asm`).

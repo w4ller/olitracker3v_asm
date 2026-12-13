@@ -1229,6 +1229,16 @@ oliv3_songFinished:    RMB 1
 ; ---------------------------------------------------------------------------
         ORG     $3100
 SONGDATA:
-        INCLUDEBIN "bettyslament2.2.bin"
+; The song is the last thing in the image. By default the committed test song
+; under songs/ is embedded (see songs/README.md), so a clean clone builds.
+; A local song overrides it: put it at songs_local/main_pcm_loop.bin
+; (git-ignored) and build with `asm6809 -d LOCAL_SONG=1 main_pcm_loop.asm`
+; (lwasm: `-DLOCAL_SONG=1`). LOCAL_SONG is undefined by default, so a plain
+; build always uses songs/.
+        IF      LOCAL_SONG
+        INCLUDEBIN "songs_local/main_pcm_loop.bin"
+        ELSE
+        INCLUDEBIN "songs/test_v04.bin"
+        ENDIF
 
         END     oliv3_START

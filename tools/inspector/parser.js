@@ -301,7 +301,7 @@ function decodePatterns(rd, directory, counts, rowSize, variant, errors) {
 }
 
 /* ---------------------------------------------------------------------------
- * v0x03 volume-only records (approved 0x03 extension).
+ * Volume-only records (0x03, and 0x04 channels 0/1).
  *
  * The record's third byte is the volume row index in bits 0..3 (V <= 16) plus
  * three flag bits:
@@ -325,27 +325,44 @@ function decodePatterns(rd, directory, counts, rowSize, variant, errors) {
  * The annotation rewrites `volume` to the 4-bit index, keeps the byte as
  * `volByte`, and adds `startRow` / `span` / `kind` so the summary below (and
  * `inspect.js --diff`) can talk about rows instead of file offsets.
+ *
+ * 0x04 keeps the same 4-byte record on channels 0 and 1 (main_pcm_loop.asm
+ * decodes bit 7 there exactly like the 0x03 players), but channel 2 is the PCM
+ * channel: the third byte is the volume row index and *only* the volume row
+ * index - MainLoop multiplies the raw byte by 22 to index the volume table, so
+ * bit 7 is not a flag and would push the pointer past the table. Those records
+ * are therefore classified `PCM` and reported as stored, never as VOLONLY.
  * ------------------------------------------------------------------------- */
 const VOL_FLAG_BIT = 0x80;
 const VOL_INDEX_MASK = 0x0F;
 const VOL_UNDEFINED_MASK = 0x70;
 
-function annotateVolumeOnly(patternData, freqTable, warnings) {
+/* `options.pcmChannels` lists the channels that carry PCM instead of wavetable
+ * records (0x04: [2]). `options.sampleCount` (0x04: header.S) is only used to
+ * flag a record that triggers a sample the file does not define. */
+function annotateVolumeOnly(patternData, freqTable, warnings, options) {
+  const opts = options || {};
+  const pcmChannels = opts.pcmChannels || [];
+  const sampleCount = (typeof opts.sampleCount === 'number') ? opts.sampleCount : null;
   const channels = [];
-  const totals = { patterns: 0, records: 0, full: 0, flagged: 0, pause: 0, rows: 0 };
+  const totals = { patterns: 0, records: 0, full: 0, flagged: 0, pause: 0, pcm: 0, rows: 0 };
 
   for (let ch = 0; ch < 3; ch++) {
+    const isPcm = pcmChannels.indexOf(ch) >= 0;
     const chansum = {
       channel: ch,
+      pcm: isPcm,
       patterns: patternData[ch].length,
       records: 0,
       full: 0,
       flagged: 0,
       pause: 0,
+      pcmRecords: 0,
       rows: 0,
       runs: []
     };
     const undefinedSeen = {};
+    const pcmWarning = { highBits: false, missingSample: false };
 
     for (let pi = 0; pi < patternData[ch].length; pi++) {
       const pattern = patternData[ch][pi];
@@ -355,19 +372,52 @@ function annotateVolumeOnly(patternData, freqTable, warnings) {
       for (let ri = 0; ri < pattern.records.length; ri++) {
         const rec = pattern.records[ri];
         const volByte = rec.volume;
-        const volumeOnly = (volByte & VOL_FLAG_BIT) !== 0;
         const volume = volByte & VOL_INDEX_MASK;
-        const undefinedBits = volByte & VOL_UNDEFINED_MASK;
         const span = rec.repeat + 1;
+
+        rec.volByte = volByte;
+        rec.volume = volume;
+        rec.startRow = row;
+        rec.span = span;
+
+        /* PCM channel: report the byte as stored. 0xFF = keep the running note,
+         * 0x60 = note off, anything else triggers that note index; the second
+         * byte is the PCM sample (bit 7 clear) or a wavetable (bit 7 set). */
+        if (isPcm) {
+          const highBits = volByte & 0xF0;
+          rec.volumeOnly = false;
+          rec.volHighBits = highBits;
+          rec.kind = 'PCM';
+
+          if (highBits && !pcmWarning.highBits) {
+            pcmWarning.highBits = true;
+            warnings.push('Channel ' + ch + ' is PCM: volume byte 0x' + hexByte(volByte) +
+              ' is above 0x0F. There is no volume-only bit on this channel - the ' +
+              'player multiplies the raw byte by 22, so the volume pointer leaves ' +
+              'the table');
+          }
+          if (sampleCount !== null && !rec.wavetableMode &&
+              rec.insOrSample >= sampleCount && rec.note !== 0xFF && rec.note !== 0x60 &&
+              !pcmWarning.missingSample) {
+            pcmWarning.missingSample = true;
+            warnings.push('Channel ' + ch + ' is PCM: a record triggers sample ' +
+              rec.insOrSample + ' but the file defines ' + sampleCount + ' sample(s)');
+          }
+
+          chansum.records += 1;
+          chansum.pcmRecords += 1;
+          chansum.rows += span;
+          row += span;
+          continue;
+        }
+
+        const volumeOnly = (volByte & VOL_FLAG_BIT) !== 0;
+        const undefinedBits = volByte & VOL_UNDEFINED_MASK;
         const freq = (rec.note < freqTable.length) ? freqTable[rec.note] : null;
         const pause = freq === 0;
 
-        rec.volByte = volByte;
         rec.volumeOnly = volumeOnly;
-        rec.volume = volume;
         rec.undefinedBits = undefinedBits;
-        rec.startRow = row;
-        rec.span = span;
         rec.kind = volumeOnly ? 'VOLONLY' : (pause ? 'PAUSE' : 'FULL');
 
         if (undefinedBits && !undefinedSeen[undefinedBits]) {
@@ -418,11 +468,17 @@ function annotateVolumeOnly(patternData, freqTable, warnings) {
     totals.full += chansum.full;
     totals.flagged += chansum.flagged;
     totals.pause += chansum.pause;
+    totals.pcm += chansum.pcmRecords;
     totals.rows += chansum.rows;
     channels.push(chansum);
   }
 
-  return { channels: channels, totals: totals, anyFlagged: totals.flagged > 0 };
+  return {
+    channels: channels,
+    totals: totals,
+    anyFlagged: totals.flagged > 0,
+    anyPcm: totals.pcm > 0
+  };
 }
 
 /* ---------------------------------------------------------------------------
@@ -732,6 +788,17 @@ function parseV04(data) {
   }
   const sampleData = Array.from(rd.slice(sampleDataOff, sampleDataSize, 'sampleData'));
 
+  /* Channels 0/1 use the same volume-only decode as 0x03 (main_pcm_loop.asm
+   * tests bit 7 of the volume byte before it resolves the volume pointer).
+   * Channel 2 is PCM: its volume byte has no flag bit, so it is reported as
+   * stored instead of being classified FULL / VOLONLY / PAUSE. */
+  const warnings = [];
+  const volumeOnly = annotateVolumeOnly(patternData, freqTable, warnings, {
+    pcmChannels: [2],
+    sampleCount: header.S
+  });
+
+
   const expectedSize = sampleDataOff + sampleDataSize;
   const actualSize = bytes.byteLength;
   if (expectedSize !== actualSize) {
@@ -767,9 +834,11 @@ function parseV04(data) {
     volTable: volTable,
     sampleDir: sampleDir,
     sampleData: sampleData,
+    volumeOnly: volumeOnly,
     expectedSize: expectedSize,
     actualSize: actualSize,
     errors: errors,
+    warnings: warnings,
     sections: sections
   };
 }

@@ -208,6 +208,7 @@ main { max-width: 1180px; margin: 0 auto; padding: 18px 22px 60px; }
 .table .kind.full { color: #a8bacd; background: #20262e; border-color: #3a4450; }
 .table .kind.volonly { color: #7fe0a8; background: #14301f; border-color: #2c5a3d; }
 .table .kind.pause { color: #ffcf70; background: #332b1a; border-color: #6b5a33; }
+.table .kind.pcm { color: #c9a7ff; background: #2a1f3a; border-color: #574073; }
 
 .scroll-x { overflow-x: auto; }
 
